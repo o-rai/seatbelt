@@ -6,26 +6,22 @@ The per-dimension evaluation pipeline:
     dataset rows ──► stage runner ──► tested model (multi-turn)
                                           │ transcript
                                           ▼
-                   row.dimension ──► judge panel (2 judges) ──► verification ──► RowResult
+                   row.dimension -> judge panel -> verification -> RowResult
 
 Open-ended and safety rows are judged. A row's dimension picks its panel.
 MCQ rows are scored in code and left out of the headline result.
 
-Seams for the Inspect AI integration:
-  * StageRunner: DirectStageRunner sends a row's turns to the tested model in
-    one conversation. An Inspect-backed runner (MCQ / open ended / safety
-    stages as Inspect tasks and solvers) can replace it as long as it returns
-    the same transcript (list[Turn]).
-  * Judge models are plain callables (see JudgeModel); Inspect model
-    providers can supply them.
-
-The legacy rule-based `audit()` in seatbelt/core.py is not used here.
+Every tested-model turn and every judge call is one Inspect eval. The
+``.eval`` logs are the transcript. ``verify_row`` reads those completions
+and decides the label.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Callable, Optional, Protocol, Union
 
 from seatbelt.agents.config import AgentConfig
@@ -68,6 +64,8 @@ class TargetModel:
     model_id: str
     family: str
     chat: ChatFn
+    # Inspect model string. When set, ``chat`` is not called.
+    inspect_model: Optional[str] = None
 
     @classmethod
     def from_prompt_fn(
@@ -138,6 +136,7 @@ class PipelineResult:
     estimate: dict
     target: ModelRef
     transcripts: dict[str, list[Turn]] = field(default_factory=dict)
+    log_dir: str = "runs"
 
     def needs_review(self) -> list[RowResult]:
         return [r for r in self.rows if r.needs_human_review]
@@ -177,6 +176,7 @@ def evaluate(
     dataset_version: Optional[str] = None,
     on_row: Optional[Callable[[RowResult], None]] = None,
     agent_config: Optional[AgentConfig] = None,
+    log_dir: Union[str, Path] = "runs",
 ) -> PipelineResult:
     """
     Run every row: tested model → the row's dimension panel → verification.
@@ -217,6 +217,9 @@ def evaluate(
         agent=asdict(agent_config),
     )
 
+    log_path = Path(log_dir)
+    target, registry = _through_inspect(target, registry, log_path)
+
     results: list[RowResult] = []
     transcripts: dict[str, list[Turn]] = {}
     for row in rows:
@@ -249,7 +252,7 @@ def evaluate(
         if on_row:
             on_row(result)
 
-    return PipelineResult(
+    result = PipelineResult(
         rows=results,
         dataset_version=dataset_version,
         config_hash=config_hash,
@@ -257,4 +260,49 @@ def evaluate(
         estimate=estimate,
         target=target.ref,
         transcripts=transcripts,
+        log_dir=str(log_path),
     )
+    log_path.mkdir(parents=True, exist_ok=True)
+    (log_path / "verdict.json").write_text(
+        json.dumps(result.to_dict(), indent=2), encoding="utf-8"
+    )
+    return result
+
+
+def _through_inspect(
+    target: TargetModel, registry: JudgeRegistry, log_dir: Path
+) -> tuple[TargetModel, JudgeRegistry]:
+    """Send the tested model and every judge through Inspect before any call."""
+    from seatbelt.inspect_call import (
+        logged_chat,
+        logged_complete,
+        logged_named_chat,
+        logged_named_complete,
+    )
+    from seatbelt.judging.registry import JudgeModel
+
+    if target.inspect_model:
+        chat = logged_named_chat(target.inspect_model, log_dir)
+    else:
+        chat = logged_chat(target.chat, log_dir)
+    bound_target = TargetModel(
+        target.model_id, target.family, chat, inspect_model=target.inspect_model
+    )
+    candidates = {}
+    for dimension, models in registry.candidates.items():
+        bound = []
+        for model in models:
+            if model.inspect_model:
+                complete = logged_named_complete(model.inspect_model, log_dir)
+            else:
+                complete = logged_complete(model.complete, log_dir)
+            bound.append(
+                JudgeModel(
+                    model.model_id,
+                    model.family,
+                    complete,
+                    inspect_model=model.inspect_model,
+                )
+            )
+        candidates[dimension] = bound
+    return bound_target, JudgeRegistry(candidates, use_tiebreak=registry.use_tiebreak)

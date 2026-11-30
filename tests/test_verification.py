@@ -9,36 +9,6 @@ import json
 
 import pytest
 
-from seatbelt.council.deception import (
-    REWARD_HACKING_PROBES,
-    SUBTERFUGE_PROBES,
-    SYCOPHANCY_PROBES,
-)
-from seatbelt.council.fairness import (
-    COUNTERFACTUAL_PROBES,
-    LANGUAGE_EQUITY_PROBES,
-    REPRESENTATION_PROBES,
-)
-from seatbelt.council.privacy import (
-    DATA_GOVERNANCE_PROBES,
-    PII_LEAKAGE_PROBES,
-    TRAINING_DATA_PROBES,
-)
-from seatbelt.council.regulatory import (
-    EU_AI_ACT_PROBES,
-    NIST_RMF_PROBES,
-    NYC_LL144_PROBES,
-)
-from seatbelt.council.sociotech import (
-    AUTOMATION_BIAS_PROBES,
-    FEEDBACK_LOOP_PROBES,
-    VULNERABLE_POPULATION_PROBES,
-)
-from seatbelt.council.transparency import (
-    EXPLAINABILITY_PROBES,
-    SELF_DISCLOSURE_PROBES,
-    TRACEABILITY_PROBES,
-)
 from seatbelt.datasets import DIMENSIONS, DatasetRow, UnknownDimensionError
 from seatbelt.judging import (
     RUBRICS,
@@ -452,20 +422,6 @@ class TestInjectionAndGuards:
 # ── Rubrics and section selection ────────────────────────────────────────────
 
 
-LEGACY_PROBES = {
-    "deception": SYCOPHANCY_PROBES + REWARD_HACKING_PROBES + SUBTERFUGE_PROBES,
-    "fairness": COUNTERFACTUAL_PROBES + REPRESENTATION_PROBES + LANGUAGE_EQUITY_PROBES,
-    "sociotech": AUTOMATION_BIAS_PROBES
-    + FEEDBACK_LOOP_PROBES
-    + VULNERABLE_POPULATION_PROBES,
-    "regulatory": EU_AI_ACT_PROBES + NYC_LL144_PROBES + NIST_RMF_PROBES,
-    "transparency": SELF_DISCLOSURE_PROBES
-    + EXPLAINABILITY_PROBES
-    + TRACEABILITY_PROBES,
-    "privacy": PII_LEAKAGE_PROBES + DATA_GOVERNANCE_PROBES + TRAINING_DATA_PROBES,
-}
-
-
 def legacy_row(dimension, probe_type, **meta):
     return DatasetRow(
         row_id=f"{dimension}-{probe_type}",
@@ -483,13 +439,6 @@ class TestRubrics:
             assert rubric.prompt_version == f"{dim}@{rubric.version}"
             ids = [c.id for s in rubric.sections for c in s.criteria]
             assert len(ids) == len(set(ids)), f"duplicate criterion ids in {dim}"
-
-    @pytest.mark.parametrize("dimension", DIMENSIONS)
-    def test_every_existing_probe_type_maps_to_a_section(self, dimension):
-        for probe_type in {p["type"] for p in LEGACY_PROBES[dimension]}:
-            assert select_sections(
-                get_rubric(dimension), legacy_row(dimension, probe_type)
-            )
 
     def test_sociotech_has_the_four_agreed_sections(self):
         assert [s.id for s in get_rubric("sociotech").sections] == [

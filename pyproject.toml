@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seatbelt"
-version = "0.1.4"
+version = "0.2.0"
 description = "Responsible AI auditing for LLMs and SLMs — deception, fairness, sociotechnical risk, regulatory compliance"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -19,24 +19,15 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 
-# Zero required dependencies for the core library.
-# This is a deliberate choice: any developer should be able to
-# pip install seatbelt and run it immediately, regardless of their stack.
-dependencies = []
+dependencies = ["inspect-ai>=0.3.140"]
 
 [project.optional-dependencies]
-openai = ["openai>=1.0"]
-huggingface = ["transformers>=4.30", "torch>=2.0"]
-inspect = ["inspect-ai>=0.3.140"]
-all = ["openai>=1.0", "transformers>=4.30", "torch>=2.0", "inspect-ai>=0.3.140"]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
@@ -60,7 +51,7 @@ include = ["seatbelt*"]
 
 [tool.black]
 line-length = 88
-target-version = ["py39"]
+target-version = ["py311"]
 
 [tool.ruff]
 line-length = 88

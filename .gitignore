@@ -20,6 +20,7 @@ htmlcov/
 
 # Local audit outputs and precomputed analysis (never commit)
 local_outputs/
+runs/
 
 # Ad-hoc audit exports (notebook / CLI runs in repo root)
 seatbelt_audit.json

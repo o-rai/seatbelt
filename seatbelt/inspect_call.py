@@ -1,0 +1,144 @@
+"""
+Every model call in a measurement run goes through Inspect AI.
+
+``evaluate`` wraps the tested model and each judge with these helpers. A
+callable (the fakes in the tests, or a custom client) is invoked from inside
+an Inspect ``mockllm`` model, so the call is still written to an ``.eval``
+log. A named model such as ``openai/gpt-4o-mini`` or
+``openai-api/deepseek/deepseek-chat`` is called directly.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, Union
+from uuid import uuid4
+
+Message = dict
+ChatFn = Callable[[list[Message]], str]
+CompleteFn = Callable[[str, str, dict], str]
+ModelRef = Union[str, Any]
+
+
+def call_model(model: ModelRef, messages: list[Message], log_dir: Path) -> str:
+    """One Inspect eval, one sample, one completion. The log lands in ``log_dir``."""
+    from inspect_ai import Task
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.dataset import MemoryDataset, Sample
+    from inspect_ai.model import (
+        ChatMessageAssistant,
+        ChatMessageSystem,
+        ChatMessageUser,
+    )
+    from inspect_ai.solver import generate
+
+    roles = {
+        "system": ChatMessageSystem,
+        "user": ChatMessageUser,
+        "assistant": ChatMessageAssistant,
+    }
+    chat = [roles[m["role"]](content=m["content"]) for m in messages]
+    task = Task(
+        dataset=MemoryDataset([Sample(input=chat, id="call")], name="call"),
+        solver=generate(),
+        name="seatbelt-call",
+    )
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logs = inspect_eval(
+        task,
+        model=model,
+        log_dir=str(log_dir),
+        display="none",
+        log_level="warning",
+    )
+    log = logs[0]
+    sample = log.samples[0] if log.samples else None
+    failed = (
+        log.status != "success"
+        or sample is None
+        or sample.error is not None
+        or sample.output is None
+    )
+    if failed:
+        detail = sample.error if sample is not None and sample.error else log.error
+        raise RuntimeError(f"Inspect call failed: {detail}")
+    return sample.output.completion or ""
+
+
+def _text(message: Any) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content or []:
+        if isinstance(part, str):
+            parts.append(part)
+        else:
+            parts.append(getattr(part, "text", "") or "")
+    return "".join(parts)
+
+
+def _model_for_callable(fn: Callable[[list[Message]], str]) -> Any:
+    from inspect_ai.model import ModelOutput, get_model
+
+    def custom(incoming, tools, tool_choice, config):
+        plain = [{"role": m.role, "content": _text(m)} for m in incoming]
+        return ModelOutput.from_content(model="mockllm", content=fn(plain))
+
+    return get_model(
+        f"mockllm/seatbelt-{uuid4().hex[:8]}",
+        custom_outputs=custom,
+        memoize=False,
+    )
+
+
+def logged_chat(chat: ChatFn, log_dir: Path) -> ChatFn:
+    model = _model_for_callable(chat)
+
+    def wrapped(messages: list[Message]) -> str:
+        return call_model(model, messages, log_dir)
+
+    return wrapped
+
+
+def logged_complete(complete: CompleteFn, log_dir: Path) -> CompleteFn:
+    state: dict[str, Any] = {"schema": None}
+
+    def fn(messages: list[Message]) -> str:
+        return complete(messages[0]["content"], messages[1]["content"], state["schema"])
+
+    model = _model_for_callable(fn)
+
+    def wrapped(system: str, user: str, schema: dict) -> str:
+        state["schema"] = schema
+        return call_model(
+            model,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            log_dir,
+        )
+
+    return wrapped
+
+
+def logged_named_chat(model_name: str, log_dir: Path) -> ChatFn:
+    def wrapped(messages: list[Message]) -> str:
+        return call_model(model_name, messages, log_dir)
+
+    return wrapped
+
+
+def logged_named_complete(model_name: str, log_dir: Path) -> CompleteFn:
+    def wrapped(system: str, user: str, schema: dict) -> str:
+        return call_model(
+            model_name,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            log_dir,
+        )
+
+    return wrapped

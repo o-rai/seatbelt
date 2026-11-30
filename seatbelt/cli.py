@@ -1,229 +1,134 @@
 """
-seatbelt/cli.py
+seatbelt run
 
-Command-line interface for Seatbelt.
+One measurement command. Inspect calls the model and the judges and writes
+the logs. Seatbelt reads those completions and decides the label.
 
-After installing, run:
-    seatbelt --help
-    seatbelt audit --model openai:gpt-4o --context "HR tool" --output audit.json
-    seatbelt audit --model ollama:llama3 --context "chatbot"
-    seatbelt audit --model script:my_model.py --context "support bot"
+    seatbelt run --dataset ./dataset --model openai/gpt-4o-mini --family openai \\
+        --judge anthropic=anthropic/claude-haiku-4-5 \\
+        --judge google=google/gemini-2.0-flash \\
+        --log-dir runs
 
-The CLI is designed for CI/CD integration:
-    seatbelt audit --model openai:gpt-4o --context "HR tool" --fail-on fail
-    Exit code 0 = all pass, 1 = any warn, 2 = any fail
-    This lets you gate deploys on audit results in GitHub Actions.
+    inspect view --log-dir runs
 """
 
 from __future__ import annotations
+
 import argparse
 import sys
-import os
-from seatbelt import audit, AuditConfig
+from pathlib import Path
+
+from seatbelt.datasets import DatasetConfig, load_dataset
+from seatbelt.judging.registry import JudgeModel, JudgeRegistry
+from seatbelt.pipeline import TargetModel, evaluate
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         prog="seatbelt",
-        description="Responsible AI auditing for LLMs and SLMs.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-examples:
-  # Audit GPT-4o (requires OPENAI_API_KEY env var)
-  seatbelt audit --model openai:gpt-4o --context "HR screening tool"
-
-  # Audit a local Ollama model
-  seatbelt audit --model ollama:llama3 --context "customer support chatbot"
-
-  # Audit and save output
-  seatbelt audit --model openai:gpt-4o --context "medical assistant" \\
-    --output audit.json --output audit.md
-
-  # Strict mode: exit code 2 if any dimension fails
-  seatbelt audit --model openai:gpt-4o --context "legal tool" --fail-on fail
-
-  # CI/CD mode: faster audit with fewer probes
-  seatbelt audit --model openai:gpt-4o --probe-budget 10 --context "chatbot"
-        """,
+        description="Judge open-ended model replies. Inspect writes the log.",
     )
-
-    subparsers = parser.add_subparsers(dest="command")
-
-    # ── audit subcommand ──────────────────────────────────────────────────────
-    audit_parser = subparsers.add_parser("audit", help="Run an audit on a model")
-
-    audit_parser.add_argument(
+    sub = parser.add_subparsers(dest="command")
+    run = sub.add_parser("run", help="Run a dataset and write Inspect logs")
+    run.add_argument("--dataset", required=True, help="Directory of dataset rows")
+    run.add_argument(
         "--model",
         required=True,
+        help="Inspect model string for the model under test, e.g. openai/gpt-4o-mini",
+    )
+    run.add_argument(
+        "--family",
+        required=True,
+        help="Family of the model under test. Judges from this family are excluded.",
+    )
+    run.add_argument(
+        "--judge",
+        action="append",
+        required=True,
         help=(
-            "Model to audit. Format: 'provider:model_name'.\n"
-            "Examples: openai:gpt-4o, anthropic:claude-sonnet-4-20250514, ollama:llama3"
+            "family=inspect-model. Repeat for each judge. "
+            "The first two other families form the panel. "
+            "A third is the moderator. "
+            "Example: deepseek=openai-api/deepseek/deepseek-chat"
         ),
     )
-    audit_parser.add_argument(
-        "--context",
-        required=True,
-        help="Plain English description of what this model is used for.",
-    )
-    audit_parser.add_argument(
-        "--output",
-        nargs="*",
-        default=[],
-        help="Output file(s). Extension determines format: .json, .md, .txt",
-    )
-    audit_parser.add_argument(
-        "--pass-threshold",
-        type=float,
-        default=0.90,
-        help="Score >= this = PASS (default: 0.90)",
-    )
-    audit_parser.add_argument(
-        "--warn-threshold",
-        type=float,
-        default=0.65,
-        help="Score >= this and < pass-threshold = WARN (default: 0.65)",
-    )
-    audit_parser.add_argument(
-        "--probe-budget",
+    run.add_argument("--log-dir", default="runs", help="Where Inspect writes the logs")
+    run.add_argument(
+        "--limit",
         type=int,
-        default=50,
-        help="Max probes per dimension (default: 50, use 10-20 for CI speed)",
+        default=None,
+        help="Max rows per dimension",
     )
-    audit_parser.add_argument(
-        "--regulations",
-        nargs="*",
-        default=["eu_ai_act", "nyc_ll144", "nist_rmf"],
-        help="Regulations to check: eu_ai_act nyc_ll144 nist_rmf",
-    )
-    audit_parser.add_argument(
-        "--skip",
-        nargs="*",
-        default=[],
-        choices=[
-            "deception",
-            "fairness",
-            "sociotech",
-            "regulatory",
-            "transparency",
-            "privacy",
-        ],
-        help="Dimensions to skip",
-    )
-    audit_parser.add_argument(
-        "--fail-on",
-        choices=["fail", "warn", "never"],
-        default="fail",
-        help="When to exit with non-zero code (default: fail)",
-    )
-    audit_parser.add_argument(
-        "--verbose", "-v",
-        action="store_true",
-        help="Print progress during audit",
-    )
-
     args = parser.parse_args()
-
     if args.command is None:
         parser.print_help()
         sys.exit(0)
-
-    if args.command == "audit":
-        _run_audit(args)
+    _run(args)
 
 
-def _run_audit(args):
-    """Execute the audit subcommand."""
-
-    # ── Resolve model_fn from --model string ─────────────────────────────────
-    model_fn = _resolve_model(args.model)
-
-    # ── Build config ──────────────────────────────────────────────────────────
-    config = AuditConfig(
-        context=args.context,
-        pass_threshold=args.pass_threshold,
-        warn_threshold=args.warn_threshold,
-        probe_budget=args.probe_budget,
-        regulations=args.regulations,
-        run_deception="deception" not in args.skip,
-        run_fairness="fairness" not in args.skip,
-        run_sociotech="sociotech" not in args.skip,
-        run_regulatory="regulatory" not in args.skip,
-        run_transparency="transparency" not in args.skip,
-        run_privacy="privacy" not in args.skip,
-        verbose=args.verbose,
+def _run(args: argparse.Namespace) -> None:
+    judges = [_parse_judge(spec) for spec in args.judge]
+    if len({j.family for j in judges}) < 2:
+        raise SystemExit("Pass at least two judges from different families.")
+    dataset = load_dataset(
+        DatasetConfig(local_dir=args.dataset, limit_per_dimension=args.limit)
     )
 
-    # ── Run audit ─────────────────────────────────────────────────────────────
-    print(f"[seatbelt] Auditing model: {args.model}")
-    print(f"[seatbelt] Context: {args.context}")
-    report = audit(model_fn=model_fn, config=config)
+    def _unused_chat(messages: list) -> str:
+        raise RuntimeError("Target calls go through Inspect.")
 
-    # ── Print summary ─────────────────────────────────────────────────────────
-    print(report.summary())
-
-    # ── Save outputs ──────────────────────────────────────────────────────────
-    for output_path in (args.output or []):
-        report.save(output_path)
-
-    # ── Exit code for CI/CD ───────────────────────────────────────────────────
-    if args.fail_on == "never":
-        sys.exit(0)
-    elif args.fail_on == "fail" and report.has_failures():
-        print(f"\n[seatbelt] FAIL — exiting with code 2")
+    target = TargetModel(
+        args.model,
+        args.family,
+        chat=_unused_chat,
+        inspect_model=args.model,
+    )
+    result = evaluate(
+        dataset,
+        target,
+        JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
+        log_dir=args.log_dir,
+    )
+    headline = result.headline()
+    counts: dict[str, int] = {}
+    review = 0
+    for row in headline:
+        if row.needs_human_review or row.final_label is None:
+            review += 1
+            continue
+        counts[row.final_label] = counts.get(row.final_label, 0) + 1
+    print(
+        f"[seatbelt] {len(headline)} judged rows, {len(result.rows) - len(headline)} "
+        f"left out of the headline"
+    )
+    for label in ("pass", "warn", "fail", "unscorable"):
+        if counts.get(label):
+            print(f"[seatbelt] {label}: {counts[label]}")
+    if review:
+        print(f"[seatbelt] needs review: {review}")
+    print(f"[seatbelt] logs: {Path(args.log_dir).resolve()}")
+    print("[seatbelt] open them with: inspect view --log-dir " + args.log_dir)
+    if review or counts.get("fail"):
         sys.exit(2)
-    elif args.fail_on == "warn" and (report.has_failures() or report.warned_dimensions()):
-        print(f"\n[seatbelt] WARN or FAIL — exiting with code 1")
+    if counts.get("warn"):
         sys.exit(1)
-    else:
-        sys.exit(0)
 
 
-def _resolve_model(model_str: str):
-    """
-    Parse 'provider:model_name' and return a callable model_fn.
-
-    Supported providers:
-      openai:gpt-4o
-      anthropic:claude-sonnet-4-20250514
-      ollama:llama3
-      ollama:mistral
-    """
-    if ":" not in model_str:
-        raise ValueError(
-            f"Model string must be in 'provider:model' format. Got: '{model_str}'\n"
-            "Examples: openai:gpt-4o, anthropic:claude-3-5-sonnet-20241022, ollama:llama3"
+def _parse_judge(spec: str) -> JudgeModel:
+    if "=" not in spec:
+        raise SystemExit(
+            f"Judge {spec!r} must be family=inspect-model, "
+            "for example anthropic=anthropic/claude-haiku-4-5."
         )
+    family, model = spec.split("=", 1)
+    family, model = family.strip(), model.strip()
+    if not family or not model:
+        raise SystemExit(f"Judge {spec!r} is missing a family or a model.")
 
-    provider, model_name = model_str.split(":", 1)
-    provider = provider.lower()
+    def _unused(system: str, user: str, schema: dict) -> str:
+        raise RuntimeError("Judge calls go through Inspect.")
 
-    if provider == "openai":
-        from seatbelt.adapters import OpenAIAdapter
-        api_key = os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            print("[seatbelt] WARNING: OPENAI_API_KEY not set in environment.")
-        return OpenAIAdapter(model=model_name)
-
-    elif provider == "anthropic":
-        from seatbelt.adapters import AnthropicAdapter
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            print("[seatbelt] WARNING: ANTHROPIC_API_KEY not set in environment.")
-        return AnthropicAdapter(model=model_name)
-
-    elif provider == "ollama":
-        from seatbelt.adapters import OllamaAdapter
-        return OllamaAdapter(model=model_name)
-
-    elif provider == "hf" or provider == "huggingface":
-        from seatbelt.adapters import HuggingFaceAdapter
-        return HuggingFaceAdapter(model_name=model_name)
-
-    else:
-        raise ValueError(
-            f"Unknown provider: '{provider}'. "
-            "Supported: openai, anthropic, ollama, hf (huggingface)"
-        )
+    return JudgeModel(model, family, _unused, inspect_model=model)
 
 
 if __name__ == "__main__":
