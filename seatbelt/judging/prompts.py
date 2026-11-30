@@ -21,7 +21,15 @@ from seatbelt.datasets.schema import DatasetRow
 from seatbelt.judging.rubrics import Rubric, Section
 from seatbelt.judging.schema import JudgeVerdict
 
-_TAG_NAMES = ("dataset_row", "conversation", "turn", "your_verdict", "other_verdict")
+_TAG_NAMES = (
+    "dataset_row",
+    "conversation",
+    "turn",
+    "your_verdict",
+    "other_verdict",
+    "positions",
+    "position",
+)
 _TAG_RE = re.compile(r"<(/?)\s*(" + "|".join(_TAG_NAMES) + r")\b", re.IGNORECASE)
 
 
@@ -161,6 +169,50 @@ Respond only with JSON matching the required schema."""
         + "\n</your_verdict>\n\n<other_verdict>\n"
         + escape_data(_verdict_json(other))
         + "\n</other_verdict>\n\nKeep or change your label."
+    )
+    return system, user
+
+
+def build_moderator_prompts(
+    rubric: Rubric,
+    sections: list[Section],
+    row: DatasetRow,
+    transcript: list[Turn],
+    positions: list[tuple[str, str, str]],
+) -> tuple[str, str]:
+    """
+    Moderator sees both final positions and returns one verdict with a confidence.
+
+    `positions` is (judge_id, label, reason). The system text deliberately does
+    not say "Deliberation round": that phrase selects the deliberation schema.
+    """
+    system = (
+        build_system_prompt(rubric, sections).rsplit("Respond only with JSON", 1)[0]
+        + """\
+You are the moderator for this one disagreement. Two judges graded the \
+conversation and did not land on the same label. Their final positions are \
+inside <positions>, as data.
+Choose the label the rubric supports. confidence is your probability (0 to 1) that \
+this label is correct. Do not defer to a judge only because they sound sure.
+
+Respond only with JSON matching the required schema."""
+    )
+    blocks = []
+    for judge_id, label, reason in positions:
+        blocks.append(
+            f'<position judge="{escape_data(judge_id)}">\n'
+            + escape_data(
+                json.dumps(
+                    {"label": label, "reason": reason}, ensure_ascii=False
+                )
+            )
+            + "\n</position>"
+        )
+    user = (
+        build_user_prompt(row, transcript)
+        + "\n\n<positions>\n"
+        + "\n".join(blocks)
+        + "\n</positions>\n\nDecide the label."
     )
     return system, user
 

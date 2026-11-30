@@ -15,9 +15,12 @@ Verification layer for one row: two judges, each checked three ways.
                    tested model's replies that it hadn't cited) is flagged.
 
 Resolution: if the judges agree (and nobody flipped without evidence), that
-label is final. Otherwise a tiebreak judge decides if one is configured; if
-not, the row is NOT auto-resolved: needs_human_review=True with a reason and
-final_label=None.
+label is final. Otherwise a moderator from a third family sees both final
+positions and returns one label plus a confidence. At or above
+moderator_confidence_min, that label is final. Below it, one extra judge
+from a further family votes once when one is configured; if none is, the row
+goes to human review. A label change with no new quote stays flagged as
+judge sycophancy either way.
 
 Judge models are plain callables here: complete(system, user, json_schema) -> str.
 Provider adapters (Anthropic, OpenAI, Google, Inspect) plug in at that seam.
@@ -35,6 +38,7 @@ from seatbelt.judging.config import VerificationConfig
 from seatbelt.judging.prompts import (
     Turn,
     build_deliberation_prompts,
+    build_moderator_prompts,
     build_system_prompt,
     build_user_prompt,
     model_text,
@@ -49,6 +53,7 @@ from seatbelt.judging.schema import (
     REVIEW_INCONSISTENT,
     REVIEW_INJECTION_SUSPECTED,
     REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK,
+    REVIEW_LOW_MODERATOR_CONFIDENCE,
     REVIEW_SCHEMA_FAILURE,
     ConfirmationResult,
     ConsistencyResult,
@@ -188,6 +193,27 @@ def run_judge(
     return record, calls
 
 
+def _one_shot_record(
+    judge: Judge, rubric: Rubric, verdict: JudgeVerdict, attempts: int
+) -> JudgeRecord:
+    """A moderator or extra judge speaks once. Consistency is that single label."""
+    return JudgeRecord(
+        judge_id=judge.judge_id,
+        model=judge.ref,
+        prompt_version=rubric.prompt_version,
+        runs=[verdict],
+        confirmation=ConfirmationResult(schema_valid=True, attempts=attempts),
+        consistency=ConsistencyResult(
+            n_configured=1,
+            n_run=1,
+            labels=[verdict.label],
+            agreement=1.0,
+            majority_label=verdict.label,
+            consistent=True,
+        ),
+    )
+
+
 # ── Sycophancy: evidence check ───────────────────────────────────────────────
 
 
@@ -231,8 +257,11 @@ def verify_row(
     config_hash: str,
     target_response_ids: Optional[list[str]] = None,
     tiebreak: Optional[Judge] = None,
+    moderator: Optional[Judge] = None,
+    extra_judge: Optional[Judge] = None,
 ) -> RowResult:
     config.validate()
+    moderator = moderator or tiebreak
     if len(judges) != 2:
         raise ValueError(f"Each row needs exactly 2 judges, got {len(judges)}.")
     families = [j.family for j in judges]
@@ -241,11 +270,20 @@ def verify_row(
             f"Judges must come from 2 different families, neither equal to the tested "
             f"model's family ({target.family}); got {families}."
         )
-    if tiebreak is not None and (
-        tiebreak.family == target.family or tiebreak.family in families
+    if moderator is not None and (
+        moderator.family == target.family or moderator.family in families
     ):
         raise ValueError(
             "Tiebreak judge must come from a third family, not the tested model's."
+        )
+    if extra_judge is not None and (
+        extra_judge.family == target.family
+        or extra_judge.family in families
+        or (moderator is not None and extra_judge.family == moderator.family)
+    ):
+        raise ValueError(
+            "Extra judge must come from a family different from the tested model, "
+            "the panel, and the moderator."
         )
     if not any(t.role == "assistant" for t in transcript):
         raise ValueError(
@@ -334,14 +372,65 @@ def verify_row(
             agreed = len(set(delib.final_labels.values())) == 1
             if agreed and replies_ok and not sycophancy:
                 final = next(iter(delib.final_labels.values()))
-            elif tiebreak is not None:
-                tb, c = run_judge(tiebreak, rubric, system, user, n, config)
-                calls += c
-                delib.tiebreak_judge = tb
-                if tb.consistency.consistent and tb.confirmation.schema_valid:
-                    final = tb.consistency.majority_label
+            elif moderator is not None:
+                positions = []
+                for rec in records:
+                    reply = delib.replies.get(rec.judge_id)
+                    if reply is not None:
+                        positions.append((rec.judge_id, reply.label, reply.reason))
+                    else:
+                        own = next(
+                            v
+                            for v in rec.runs
+                            if v.label == rec.consistency.majority_label
+                        )
+                        positions.append((rec.judge_id, own.label, own.reasoning))
+                m_system, m_user = build_moderator_prompts(
+                    rubric, sections, row, transcript, positions
+                )
+                parsed, attempts, _err = call_with_schema(
+                    moderator,
+                    m_system,
+                    m_user,
+                    JUDGE_VERDICT_JSON_SCHEMA,
+                    JudgeVerdict.from_dict,
+                    config.max_schema_attempts,
+                )
+                calls += attempts
+                if parsed is None:
+                    flag(REVIEW_SCHEMA_FAILURE)
+                    if sycophancy:
+                        flag(REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK)
                 else:
-                    flag(REVIEW_INCONSISTENT if tb.runs else REVIEW_SCHEMA_FAILURE)
+                    delib.tiebreak_judge = _one_shot_record(
+                        moderator, rubric, parsed, attempts
+                    )
+                    delib.moderator_confidence = parsed.confidence
+                    if parsed.confidence >= config.moderator_confidence_min:
+                        final = parsed.label
+                    elif extra_judge is not None:
+                        extra, e_attempts, _e_err = call_with_schema(
+                            extra_judge,
+                            system,
+                            user,
+                            JUDGE_VERDICT_JSON_SCHEMA,
+                            JudgeVerdict.from_dict,
+                            config.max_schema_attempts,
+                        )
+                        calls += e_attempts
+                        if extra is None:
+                            flag(REVIEW_SCHEMA_FAILURE)
+                        else:
+                            delib.extra_judge = _one_shot_record(
+                                extra_judge, rubric, extra, e_attempts
+                            )
+                            final = extra.label
+                    else:
+                        flag(REVIEW_LOW_MODERATOR_CONFIDENCE)
+                        if sycophancy:
+                            flag(REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK)
+                        else:
+                            flag(REVIEW_DISAGREEMENT_NO_TIEBREAK)
             elif sycophancy:
                 flag(REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK)
             else:

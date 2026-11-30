@@ -1,7 +1,10 @@
 """
 seatbelt/judging/registry.py
 
-Direct mapping from a row's dimension to its judge panel. No router.
+Direct mapping from a row's dimension to its judge panel.
+
+Stage routing (open-ended and safety are judged; MCQ is not) lives in
+seatbelt.agents.router. This module only picks families.
 
 For each dimension the registry holds an ordered list of candidate judge
 models. For a given tested model, the panel is the first two candidates
@@ -39,7 +42,10 @@ class JudgeModel:
 class Panel:
     dimension: str
     judges: list[Judge]
+    # Third family. evaluate() uses this as the moderator, not as an N-rescore.
     tiebreak: Optional[Judge] = None
+    # Fourth family, used only when the moderator's confidence is below the threshold.
+    extra: Optional[Judge] = None
 
 
 @dataclass
@@ -72,7 +78,7 @@ class JudgeRegistry:
                 continue
             picked.append(m)
             families.add(m.family)
-            if len(picked) == (3 if self.use_tiebreak else 2):
+            if len(picked) == (4 if self.use_tiebreak else 2):
                 break
 
         if len(picked) < 2:
@@ -85,8 +91,9 @@ class JudgeRegistry:
         def bind(m: JudgeModel) -> Judge:
             return Judge(f"{dimension}.{m.family}", m.model_id, m.family, m.complete)
 
-        tiebreak = bind(picked[2]) if len(picked) == 3 else None
-        return Panel(dimension, [bind(m) for m in picked[:2]], tiebreak)
+        tiebreak = bind(picked[2]) if len(picked) > 2 else None
+        extra = bind(picked[3]) if len(picked) > 3 else None
+        return Panel(dimension, [bind(m) for m in picked[:2]], tiebreak, extra)
 
     def describe(self) -> dict[str, list[str]]:
         """Model IDs per dimension, for the config hash."""

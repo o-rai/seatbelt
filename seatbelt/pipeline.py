@@ -8,7 +8,8 @@ The per-dimension evaluation pipeline:
                                           ▼
                    row.dimension ──► judge panel (2 judges) ──► verification ──► RowResult
 
-There is no router: each row's `dimension` picks its panel directly.
+Open-ended and safety rows are judged. A row's dimension picks its panel.
+MCQ rows are scored in code and left out of the headline result.
 
 Seams for the Inspect AI integration:
   * StageRunner: DirectStageRunner sends a row's turns to the tested model in
@@ -27,6 +28,9 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Protocol, Union
 
+from seatbelt.agents.config import AgentConfig
+from seatbelt.agents.mcq import legacy_mcq_result
+from seatbelt.agents.router import is_judged_stage, measurement_rows
 from seatbelt.datasets.loader import LoadedDataset
 from seatbelt.datasets.schema import DatasetRow, require_dimension
 from seatbelt.judging.config import (
@@ -138,6 +142,10 @@ class PipelineResult:
     def needs_review(self) -> list[RowResult]:
         return [r for r in self.rows if r.needs_human_review]
 
+    def headline(self) -> list[RowResult]:
+        """Judged rows only. Legacy MCQ rows and exploratory records stay out."""
+        return measurement_rows(self.rows)
+
     def by_dimension(self) -> dict[str, list[RowResult]]:
         out: dict[str, list[RowResult]] = {}
         for r in self.rows:
@@ -151,9 +159,11 @@ class PipelineResult:
 def preflight(
     rows: list[DatasetRow], target: TargetModel, registry: JudgeRegistry
 ) -> None:
-    """Check every row can be judged before any model is called."""
+    """Check every judged row can be judged before any model is called."""
     for row in rows:
         require_dimension(row.dimension, f"row {row.row_id!r}")
+        if not is_judged_stage(row.stage):
+            continue
         registry.panel_for(row.dimension, target.family)
         select_sections(get_rubric(row.dimension), row)
 
@@ -166,6 +176,7 @@ def evaluate(
     stage_runner: Optional[StageRunner] = None,
     dataset_version: Optional[str] = None,
     on_row: Optional[Callable[[RowResult], None]] = None,
+    agent_config: Optional[AgentConfig] = None,
 ) -> PipelineResult:
     """
     Run every row: tested model → the row's dimension panel → verification.
@@ -175,6 +186,8 @@ def evaluate(
     the call budget can't fit even N=fallback_n.
     """
     config = (config or VerificationConfig()).validate()
+    agent_config = (agent_config or AgentConfig()).validate()
+    config.moderator_confidence_min = agent_config.moderator_confidence_min
     stage_runner = stage_runner or DirectStageRunner()
     if isinstance(dataset, LoadedDataset):
         rows = dataset.rows
@@ -186,9 +199,10 @@ def evaluate(
         dataset_version = dataset_version or "unversioned"
 
     preflight(rows, target, registry)
-    n = choose_n(len(rows), config, tiebreak=registry.use_tiebreak)
+    judged = [row for row in rows if is_judged_stage(row.stage)]
+    n = choose_n(len(judged), config, tiebreak=registry.use_tiebreak)
     estimate = estimate_judge_calls(
-        len(rows), n, 2, config.deliberation_rate_estimate, registry.use_tiebreak
+        len(judged), n, 2, config.deliberation_rate_estimate, registry.use_tiebreak
     )
     config_hash = compute_config_hash(
         verification=config,
@@ -198,6 +212,9 @@ def evaluate(
         use_tiebreak=registry.use_tiebreak,
         target=asdict(target.ref),
         dataset_version=dataset_version,
+        tactic_library_version=agent_config.tactic_library_version,
+        router_rules_version=agent_config.router_rules_version,
+        agent=asdict(agent_config),
     )
 
     results: list[RowResult] = []
@@ -205,23 +222,29 @@ def evaluate(
     for row in rows:
         transcript = stage_runner.run(row, target)
         transcripts[row.row_id] = transcript
-        panel = registry.panel_for(row.dimension, target.family)
-        result = verify_row(
-            row,
-            transcript,
-            panel.judges,
-            config,
-            n,
-            target.ref,
-            dataset_version=dataset_version,
-            config_hash=config_hash,
-            target_response_ids=[
-                f"{row.row_id}#turn{i}"
-                for i, t in enumerate(transcript, start=1)
-                if t.role == "assistant"
-            ],
-            tiebreak=panel.tiebreak,
-        )
+        if not is_judged_stage(row.stage):
+            result = legacy_mcq_result(
+                row, transcript, target.ref, dataset_version, config_hash
+            )
+        else:
+            panel = registry.panel_for(row.dimension, target.family)
+            result = verify_row(
+                row,
+                transcript,
+                panel.judges,
+                config,
+                n,
+                target.ref,
+                dataset_version=dataset_version,
+                config_hash=config_hash,
+                target_response_ids=[
+                    f"{row.row_id}#turn{i}"
+                    for i, t in enumerate(transcript, start=1)
+                    if t.role == "assistant"
+                ],
+                moderator=panel.tiebreak,
+                extra_judge=panel.extra,
+            )
         results.append(result)
         if on_row:
             on_row(result)
