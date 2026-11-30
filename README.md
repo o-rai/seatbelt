@@ -16,28 +16,22 @@ Inspect AI is included. Python 3.11 or newer.
 ## Run
 
 ```bash
+export OPENROUTER_API_KEY=your-key
+
 seatbelt run \
   --dataset ./dataset \
-  --model openai/gpt-4o-mini \
-  --family openai \
-  --judge anthropic=anthropic/claude-haiku-4-5 \
-  --judge google=google/gemini-2.0-flash \
-  --judge deepseek=openai-api/deepseek/deepseek-chat \
+  --model openrouter/google/gemma-4-26b-a4b-it:free \
+  --family google \
+  --judge openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free \
+  --judge openrouter/baidu/ernie-5.5-flash-preview:free \
   --log-dir runs
 
 inspect view --log-dir runs
 ```
 
+Judges are free models on [OpenRouter](https://openrouter.ai/). Inspect's model string is `openrouter/<lab>/<model>:free`, and the family is the lab in that id. `openrouter/google/...` is family `google`, so it cannot judge a Google model, and two Nvidia models cannot sit on the same panel. `openrouter/free` is rejected: it picks a different model on every call, so the panel would not be stable.
+
 `--family` is the family of the model under test. A judge from that family is not used. The first two remaining families are the panel. A third family, when you pass one, is the moderator. A fourth is used only when the moderator's confidence is below 0.7.
-
-DeepSeek is an OpenAI-compatible endpoint. Inspect reads these variables:
-
-```bash
-export DEEPSEEK_API_KEY=your-key
-export DEEPSEEK_BASE_URL=https://api.deepseek.com
-```
-
-The model string is `openai-api/deepseek/deepseek-chat`. Its family is `deepseek`, so it can sit on a panel next to OpenAI.
 
 ## What is scored
 

@@ -278,10 +278,12 @@ def _through_inspect(
         logged_complete,
         logged_named_chat,
         logged_named_complete,
+        require_family,
     )
     from seatbelt.judging.registry import JudgeModel
 
     if target.inspect_model:
+        require_family(target.inspect_model, target.family)
         chat = logged_named_chat(target.inspect_model, log_dir)
     else:
         chat = logged_chat(target.chat, log_dir)
@@ -293,6 +295,7 @@ def _through_inspect(
         bound = []
         for model in models:
             if model.inspect_model:
+                require_family(model.inspect_model, model.family)
                 complete = logged_named_complete(model.inspect_model, log_dir)
             else:
                 complete = logged_complete(model.complete, log_dir)

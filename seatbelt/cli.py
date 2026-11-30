@@ -4,9 +4,10 @@ seatbelt run
 One measurement command. Inspect calls the model and the judges and writes
 the logs. Seatbelt reads those completions and decides the label.
 
-    seatbelt run --dataset ./dataset --model openai/gpt-4o-mini --family openai \\
-        --judge anthropic=anthropic/claude-haiku-4-5 \\
-        --judge google=google/gemini-2.0-flash \\
+    seatbelt run --dataset ./dataset \\
+        --model openrouter/google/gemma-4-26b-a4b-it:free --family google \\
+        --judge openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free \\
+        --judge openrouter/baidu/ernie-5.5-flash-preview:free \\
         --log-dir runs
 
     inspect view --log-dir runs
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 
 from seatbelt.datasets import DatasetConfig, load_dataset
+from seatbelt.inspect_call import openrouter_family, require_family
 from seatbelt.judging.registry import JudgeModel, JudgeRegistry
 from seatbelt.pipeline import TargetModel, evaluate
 
@@ -34,7 +36,11 @@ def main() -> None:
     run.add_argument(
         "--model",
         required=True,
-        help="Inspect model string for the model under test, e.g. openai/gpt-4o-mini",
+        help=(
+            "Inspect model string for the model under test. "
+            "A free OpenRouter model looks like "
+            "openrouter/google/gemma-4-26b-a4b-it:free."
+        ),
     )
     run.add_argument(
         "--family",
@@ -46,10 +52,10 @@ def main() -> None:
         action="append",
         required=True,
         help=(
-            "family=inspect-model. Repeat for each judge. "
-            "The first two other families form the panel. "
-            "A third is the moderator. "
-            "Example: deepseek=openai-api/deepseek/deepseek-chat"
+            "One judge. Repeat for each. "
+            "Pass family=model, or an OpenRouter id and the family is the lab "
+            "in that id (openrouter/nvidia/... is family nvidia). "
+            "A specific :free model is required. openrouter/free is not one model."
         ),
     )
     run.add_argument("--log-dir", default="runs", help="Where Inspect writes the logs")
@@ -67,6 +73,10 @@ def main() -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
+    try:
+        require_family(args.model, args.family)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     judges = [_parse_judge(spec) for spec in args.judge]
     if len({j.family for j in judges}) < 2:
         raise SystemExit("Pass at least two judges from different families.")
@@ -115,15 +125,24 @@ def _run(args: argparse.Namespace) -> None:
 
 
 def _parse_judge(spec: str) -> JudgeModel:
-    if "=" not in spec:
-        raise SystemExit(
-            f"Judge {spec!r} must be family=inspect-model, "
-            "for example anthropic=anthropic/claude-haiku-4-5."
-        )
-    family, model = spec.split("=", 1)
-    family, model = family.strip(), model.strip()
+    if "=" in spec:
+        family, model = spec.split("=", 1)
+        family, model = family.strip(), model.strip()
+    else:
+        family, model = "", spec.strip()
+    inferred = openrouter_family(model)
+    if not family:
+        family = inferred or ""
     if not family or not model:
-        raise SystemExit(f"Judge {spec!r} is missing a family or a model.")
+        raise SystemExit(
+            f"Judge {spec!r} needs a family and a model. "
+            "An OpenRouter id supplies the family itself: "
+            "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free."
+        )
+    try:
+        family = require_family(model, family)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     def _unused(system: str, user: str, schema: dict) -> str:
         raise RuntimeError("Judge calls go through Inspect.")

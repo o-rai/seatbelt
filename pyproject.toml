@@ -25,7 +25,11 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 
-dependencies = ["inspect-ai>=0.3.140"]
+dependencies = [
+    "inspect-ai>=0.3.140",
+    # Inspect's OpenRouter provider imports the OpenAI client.
+    "openai>=3.4.0",
+]
 
 [project.optional-dependencies]
 dev = [

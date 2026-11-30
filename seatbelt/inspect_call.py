@@ -5,7 +5,7 @@ Every model call in a measurement run goes through Inspect AI.
 callable (the fakes in the tests, or a custom client) is invoked from inside
 an Inspect ``mockllm`` model, so the call is still written to an ``.eval``
 log. A named model such as ``openai/gpt-4o-mini`` or
-``openai-api/deepseek/deepseek-chat`` is called directly.
+``openrouter/google/gemma-4-26b-a4b-it:free`` is called directly.
 """
 
 from __future__ import annotations
@@ -18,6 +18,46 @@ Message = dict
 ChatFn = Callable[[list[Message]], str]
 CompleteFn = Callable[[str, str, dict], str]
 ModelRef = Union[str, Any]
+
+
+def openrouter_family(model: str) -> str | None:
+    """The lab behind an OpenRouter model string.
+
+    ``openrouter/google/gemma-4-26b-a4b-it:free`` is family ``google``.
+    ``openrouter/free`` is the random free router, which is not one model,
+    so it has no family.
+    """
+    prefix = "openrouter/"
+    if not model.startswith(prefix):
+        return None
+    rest = model[len(prefix) :]
+    org, sep, name = rest.partition("/")
+    if not sep or not org or not name:
+        return None
+    return org
+
+
+def require_stable_model(model: str) -> str:
+    """Reject the OpenRouter free router. It picks a different model per call."""
+    if model.startswith("openrouter/") and openrouter_family(model) is None:
+        raise ValueError(
+            f"{model} picks a different free model on each call. "
+            "Name one free model, for example "
+            "openrouter/google/gemma-4-26b-a4b-it:free."
+        )
+    return model
+
+
+def require_family(model: str, family: str) -> str:
+    """An OpenRouter model's family is the lab in its id, not ``openrouter``."""
+    require_stable_model(model)
+    derived = openrouter_family(model)
+    if derived is not None and family != derived:
+        raise ValueError(
+            f"Family for {model} is {derived!r}, not {family!r}. "
+            "Judges from the same lab cannot grade each other."
+        )
+    return family
 
 
 def call_model(model: ModelRef, messages: list[Message], log_dir: Path) -> str:
