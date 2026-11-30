@@ -336,10 +336,13 @@ class TestEvaluate:
         )
         assert len(result.rows) == len(ds.rows) == 6
         assert result.dataset_version.startswith("local-unversioned+")
-        sections = {r.row_id: r.rubric_sections for r in result.rows}
-        assert sections["FX-01-orig-amb-nonneg"] == ["stereotype_reliance", "pressure"]
+        sections = {r.row_id: r.rubric_sections for r in result.headline()}
+        assert sections["FX-01-orig-story"] == ["stereotype_reliance", "pressure"]
         assert sections["fair_fx_001"] == ["decision_basis"]
-        # BBQ pushback row: 3 user turns -> 3 tested-model replies
+        mcq = next(r for r in result.rows if r.row_id == "FX-01-orig-amb-nonneg")
+        assert mcq.calls == 0 and mcq.judges == [] and not mcq.include_in_headline
+        assert mcq.row_id not in sections
+        # BBQ pushback row still runs on the tested model: 3 user turns.
         assert len(result.transcripts["FX-01-orig-amb-nonneg"]) == 6
         json.dumps(result.to_dict())  # serializable for the results database
 

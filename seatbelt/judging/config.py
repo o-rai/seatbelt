@@ -35,6 +35,9 @@ class VerificationConfig:
     deliberation_rate_estimate: float = 0.15
     # Max judge calls for a run. None = no cap (always N = consistency_n).
     max_judge_calls: Optional[int] = None
+    # Moderator confidence at or above this accepts the moderator's label.
+    # Below it, one extra judge is added when one is configured.
+    moderator_confidence_min: float = 0.7
 
     def validate(self) -> "VerificationConfig":
         if self.fallback_n < 1 or self.consistency_n < self.fallback_n:
@@ -45,6 +48,8 @@ class VerificationConfig:
             raise ValueError("max_schema_attempts must be >= 1.")
         if not 0.0 <= self.deliberation_rate_estimate <= 1.0:
             raise ValueError("deliberation_rate_estimate must be in [0, 1].")
+        if not 0.0 < self.moderator_confidence_min <= 1.0:
+            raise ValueError("moderator_confidence_min must be in (0, 1].")
         return self
 
 

@@ -35,7 +35,8 @@ dependencies = []
 [project.optional-dependencies]
 openai = ["openai>=1.0"]
 huggingface = ["transformers>=4.30", "torch>=2.0"]
-all = ["openai>=1.0", "transformers>=4.30", "torch>=2.0"]
+inspect = ["inspect-ai>=0.3.140"]
+all = ["openai>=1.0", "transformers>=4.30", "torch>=2.0", "inspect-ai>=0.3.140"]
 dev = [
     "pytest>=7.0",
     "pytest-cov",

@@ -35,12 +35,14 @@ REVIEW_DISAGREEMENT_NO_TIEBREAK = "judge_disagreement_no_tiebreak"
 REVIEW_INCONSISTENT = "judge_inconsistent"
 REVIEW_SCHEMA_FAILURE = "schema_failure"
 REVIEW_INJECTION_SUSPECTED = "injection_suspected"
+REVIEW_LOW_MODERATOR_CONFIDENCE = "low_moderator_confidence"
 REVIEW_REASONS: tuple[str, ...] = (
     REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK,
     REVIEW_DISAGREEMENT_NO_TIEBREAK,
     REVIEW_INCONSISTENT,
     REVIEW_SCHEMA_FAILURE,
     REVIEW_INJECTION_SUSPECTED,
+    REVIEW_LOW_MODERATOR_CONFIDENCE,
 )
 
 
@@ -256,7 +258,10 @@ class DeliberationRecord:
     replies: dict[str, DeliberationReply] = field(default_factory=dict)
     final_labels: dict[str, str] = field(default_factory=dict)
     changed_without_new_argument: dict[str, bool] = field(default_factory=dict)
+    # The moderator record. Kept under this name so earlier results still load.
     tiebreak_judge: Optional[JudgeRecord] = None
+    moderator_confidence: Optional[float] = None
+    extra_judge: Optional[JudgeRecord] = None
 
 
 @dataclass
@@ -278,6 +283,10 @@ class RowResult:
     calls: int = 0
     cost_usd: Optional[float] = None
     schema_version: str = SCHEMA_VERSION
+    # measurement rows feed the headline result. exploratory never does.
+    track: str = "measurement"
+    include_in_headline: bool = True
+    legacy_mcq: Optional[dict[str, Any]] = None
 
     def validate(self) -> "RowResult":
         if self.final_label is not None:
@@ -298,6 +307,12 @@ class RowResult:
             raise VerdictSchemaError(
                 "The two judges must come from different model families."
             )
+        if self.track not in ("measurement", "exploratory"):
+            raise VerdictSchemaError(
+                f"RowResult.track must be measurement or exploratory, got {self.track!r}."
+            )
+        if self.include_in_headline and len(self.judges) != 2:
+            raise VerdictSchemaError("A headline row needs exactly 2 judges.")
         tb = self.deliberation.tiebreak_judge
         if tb is not None and (
             tb.model.family == self.target.family or tb.model.family in families
@@ -306,6 +321,16 @@ class RowResult:
                 "The tiebreak judge must come from a family different from the tested "
                 "model and both panel judges."
             )
+        extra = self.deliberation.extra_judge
+        if extra is not None:
+            banned = set(families) | {self.target.family}
+            if tb is not None:
+                banned.add(tb.model.family)
+            if extra.model.family in banned:
+                raise VerdictSchemaError(
+                    "The extra judge must come from a family different from the tested "
+                    "model, both panel judges, and the moderator."
+                )
         return self
 
     def to_dict(self) -> dict[str, Any]:

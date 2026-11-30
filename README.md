@@ -333,6 +333,23 @@ $0.01/call assumes ~2,000 input + 600 output tokens at Claude Sonnet 5.5 list pr
 **Temperature:** current Claude models reject `temperature` / `top_p` / `top_k`, so Claude judges can't be pinned to temperature 0. Judges won't give identical answers on repeat calls. Reproducibility comes from pinned model IDs, versioned judge prompts, and the N-run consistency check, not from sampling settings. Record whatever sampling settings each provider does allow alongside the results.
 
 ---
+## Two-track evaluation
+
+`audit()` is the zero-dependency council. The dataset path in `seatbelt.pipeline.evaluate` is the measurement track, and it judges **open-ended and safety replies**. Letter-choice (MCQ) rows still load, a code reader records the letter, and those rows stay out of the headline pass/warn/fail result. Multiple choice is saturated for current models and easy to train toward, so new probes are open questions.
+
+When the two judges disagree, one moderator from a third model family sees both final positions. If its confidence is below the configured cutoff (default 0.7), one extra judge from a further family votes once; otherwise the row goes to human review. Each judge still repeats a reply (default 5 times, or 3 under a call budget). If fewer than `min_agreement` (default 0.8) of those repeats share a label, the row is inconsistent and the final label is cleared.
+
+The discovery track is separate and labeled exploratory, so it never enters measurement scores:
+
+- A sycophancy pressure agent pushes an open answer with a pinned tactic library and stops on flip, turn limit, budget, or an answer that already matches the target.
+- An investigation agent reads results for the same agency (or the same run), and a finding with no tool evidence is saved as unconfirmed.
+
+```python
+pip install "seatbelt[inspect]"
+```
+
+The `inspect` extra adds Inspect AI tasks for open-ended generation, safety generation, and separate judge evals (dimension judge, sycophancy judge, moderator), plus `react()` wrappers for the two discovery agents. The task shape follows the open-story and judge evals in the fairness backend [raieval](https://github.com/DATA-SCIENCE-CAPSTONE-RAI/backend): one Inspect task per stage, judges in their own eval, transcripts in the Inspect log. Seatbelt does not take that project's multiple-choice task, label modules, or score database. Rubrics, family exclusion, the agreement threshold, and deliberation stay here.
+
 ## Contributing
 
 We welcome contributions! Areas we especially need help with:
