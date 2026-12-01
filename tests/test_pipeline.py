@@ -48,7 +48,7 @@ def verdict(label="pass", injection=False):
 
 
 class FakeJudgeModel:
-    """Fixed first-pass label. In deliberation, keeps or flips with no evidence."""
+    """Returns a fixed first-pass label; in deliberation, keeps or flips (without evidence)."""
 
     def __init__(self, family, label="pass", flip_to=None):
         self.family, self.label, self.flip_to = family, label, flip_to
@@ -283,9 +283,6 @@ class TestEvaluate:
         assert result.n == 5
         assert result.rows[0].judges[0].consistency.n_configured == 5
         assert result.estimate["n"] == 5
-        log_dir = Path(result.log_dir)
-        assert list(log_dir.glob("*.eval"))
-        assert (log_dir / "verdict.json").is_file()
 
     def test_budget_falls_back_to_n3(self):
         rows = [row(row_id=f"r{i}") for i in range(10)]

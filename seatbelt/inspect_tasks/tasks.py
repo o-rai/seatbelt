@@ -32,7 +32,7 @@ def _require_inspect():
         import inspect_ai  # noqa: F401
     except ImportError as exc:
         raise ImportError(
-            "Inspect AI is required. Install seatbelt on Python 3.11 or newer."
+            "Inspect tasks need the inspect extra: pip install 'seatbelt[inspect]'."
         ) from exc
 
 

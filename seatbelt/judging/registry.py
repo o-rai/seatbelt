@@ -36,8 +36,6 @@ class JudgeModel:
     model_id: str
     family: str
     complete: CompleteFn
-    # Inspect model string, when this judge is a provider model rather than a callable.
-    inspect_model: Optional[str] = None
 
 
 @dataclass

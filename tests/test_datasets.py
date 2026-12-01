@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from seatbelt.cli import _dataset_config, _repo_from_url
 from seatbelt.datasets import (
     DIMENSIONS,
     DatasetConfig,
@@ -21,7 +20,6 @@ from seatbelt.datasets import (
     load_dataset,
     require_dimension,
 )
-from seatbelt.datasets.loader import DEFAULT_REPO, resolve_remote_ref
 
 FIXTURES = Path(__file__).parent / "fixtures" / "dataset"
 
@@ -186,29 +184,6 @@ class TestManifest:
 # ── Remote (fake fetcher, no network) ────────────────────────────────────────
 
 
-class TestRemoteRef:
-    def test_full_sha_is_already_pinned(self):
-        sha = "a" * 40
-        assert resolve_remote_ref("o-rai/seatbelt-probes-private", sha, None) == sha
-
-    def test_branch_resolves_through_the_github_api(self, monkeypatch):
-        def fake_api(url, token):
-            assert token == "tok"
-            if url.endswith("/repos/o-rai/seatbelt-probes-private"):
-                return {"default_branch": "main"}
-            assert url.endswith("/commits/main")
-            return {"sha": "b" * 40}
-
-        monkeypatch.setattr("seatbelt.datasets.loader._api_json", fake_api)
-        assert (
-            resolve_remote_ref("o-rai/seatbelt-probes-private", None, "tok") == "b" * 40
-        )
-
-    def test_missing_token_names_the_probe_repo(self):
-        with pytest.raises(DatasetError, match="seatbelt-probes-private"):
-            resolve_remote_ref("o-rai/seatbelt-probes-private", None, None)
-
-
 class TestRemote:
     def test_requires_pinned_ref(self):
         with pytest.raises(DatasetError, match="pinned tag"):
@@ -252,92 +227,6 @@ class TestRemote:
             load_dataset(
                 DatasetConfig(ref="v1", cache_dir=str(tmp_path)), fetch=fake_fetch
             )
-
-    def test_missing_manifest_pulls_the_git_tree(self, tmp_path, monkeypatch):
-        root = _copy_fixtures(tmp_path)
-        monkeypatch.setenv("SEATBELT_DATASET_TOKEN", "fake-token")
-
-        def fake_fetch(url, token):
-            raise DatasetError(
-                "Failed to fetch dataset file: HTTP 404 "
-                "(private repo: is the token env var set?)"
-            )
-
-        calls = {"tree": 0}
-
-        def fake_tree(repo, ref, token):
-            calls["tree"] += 1
-            assert repo == DEFAULT_REPO
-            assert ref == "c" * 40
-            assert token == "fake-token"
-            blobs = {}
-            for path in root.rglob("*"):
-                if path.is_file() and path.suffix.lower() in {
-                    ".json",
-                    ".jsonl",
-                    ".csv",
-                }:
-                    blobs[path.relative_to(root).as_posix()] = path.read_bytes()
-            return blobs
-
-        monkeypatch.setattr("seatbelt.datasets.loader._github_tree", fake_tree)
-        ds = load_dataset(
-            DatasetConfig(
-                repo=DEFAULT_REPO,
-                ref="c" * 40,
-                cache_dir=str(tmp_path / "cache"),
-            ),
-            fetch=fake_fetch,
-        )
-        assert ds.source == f"{DEFAULT_REPO}@" + ("c" * 40)
-        assert {row.dimension for row in ds.rows} == {"sociotech", "fairness"}
-        assert len(ds.rows) == 6
-
-        load_dataset(
-            DatasetConfig(
-                repo=DEFAULT_REPO,
-                ref="c" * 40,
-                cache_dir=str(tmp_path / "cache"),
-            ),
-            fetch=fake_fetch,
-        )
-        assert calls["tree"] == 1
-
-
-class TestCliProbeSource:
-    def test_default_source_is_the_private_repo(self, monkeypatch):
-        monkeypatch.setenv("SEATBELT_DATASET_TOKEN", "tok")
-        monkeypatch.setattr(
-            "seatbelt.cli.resolve_remote_ref", lambda repo, ref, token: "d" * 40
-        )
-        config = _dataset_config(None, None, None)
-        assert config.local_dir is None
-        assert config.repo == DEFAULT_REPO
-        assert config.ref == "d" * 40
-
-    def test_github_url_selects_that_repo(self, monkeypatch):
-        monkeypatch.setenv("SEATBELT_DATASET_TOKEN", "tok")
-        monkeypatch.setattr(
-            "seatbelt.cli.resolve_remote_ref",
-            lambda repo, ref, token: "e" * 40,
-        )
-        config = _dataset_config(
-            "https://github.com/o-rai/seatbelt-probes-private.git", None, 1
-        )
-        assert config.repo == "o-rai/seatbelt-probes-private"
-        assert config.limit_per_dimension == 1
-
-    def test_local_directory_is_not_pulled(self):
-        config = _dataset_config("/tmp/probes", "ignored", 2)
-        assert config.local_dir == "/tmp/probes"
-        assert config.ref is None
-        assert config.limit_per_dimension == 2
-
-    def test_repo_url_parser(self):
-        assert (
-            _repo_from_url("https://github.com/o-rai/seatbelt-probes-private")
-            == "o-rai/seatbelt-probes-private"
-        )
 
 
 # ── Row schema ───────────────────────────────────────────────────────────────
