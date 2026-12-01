@@ -120,8 +120,7 @@ def _run(args: argparse.Namespace) -> None:
         "[seatbelt] judges: "
         + ", ".join(f"{judge.family}={judge.inspect_model}" for judge in judges)
     )
-    if len({j.family for j in judges}) < 2:
-        raise SystemExit("Pass at least two judges from different families.")
+    seats = _judge_seats(judges, args.family)
     _load_env_file(Path(".env"))
     remote = args.dataset is None or _is_github_dataset(args.dataset)
     if remote:
@@ -142,7 +141,7 @@ def _run(args: argparse.Namespace) -> None:
         print(
             "[seatbelt] no probes for "
             + ", ".join(missing)
-            + ". The probe repo has no folder for "
+            + ". The probe source has no folder for "
             + ("that dimension." if len(missing) == 1 else "those dimensions.")
         )
 
@@ -158,7 +157,7 @@ def _run(args: argparse.Namespace) -> None:
     result = evaluate(
         dataset,
         target,
-        JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
+        JudgeRegistry.uniform(judges, use_tiebreak=seats >= 3),
         log_dir=args.log_dir,
         run_agents=True,
     )
@@ -193,6 +192,26 @@ def _run(args: argparse.Namespace) -> None:
         sys.exit(2)
     if counts.get("warn"):
         sys.exit(1)
+
+
+def _judge_seats(judges: list[JudgeModel], target_family: str) -> int:
+    """Number of judge families that can sit for this target. Stops on a bad panel."""
+    seen: dict[str, str] = {}
+    for judge in judges:
+        if judge.family in seen:
+            raise SystemExit(
+                f"Judges {seen[judge.family]} and {judge.inspect_model} are both "
+                f"family {judge.family!r}. A lab can fill only one seat: pass one."
+            )
+        seen[judge.family] = judge.inspect_model or judge.model_id
+    seats = len([family for family in seen if family != target_family])
+    if seats < 2:
+        raise SystemExit(
+            f"The model under test is family {target_family!r}, which leaves "
+            f"{seats} judge famil{'y' if seats == 1 else 'ies'} of the "
+            f"{len(seen)} passed. Pass two judges from other families with --judge."
+        )
+    return seats
 
 
 def _parse_judge(spec: str) -> JudgeModel:
