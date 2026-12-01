@@ -16,8 +16,18 @@ Inspect AI is included. Python 3.11 or newer.
 ## Run
 
 ```bash
-export OPENROUTER_API_KEY=your-key
+cp .env.example .env
+```
 
+Put your OpenRouter key in `.env`:
+
+```
+OPENROUTER_API_KEY=your-key
+```
+
+`.env` is gitignored, so the key stays on your machine. Inspect reads that file when a run starts. Run from the directory that contains it.
+
+```bash
 seatbelt run \
   --dataset ./dataset \
   --model openrouter/google/gemma-4-26b-a4b-it:free \
