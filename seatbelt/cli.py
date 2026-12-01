@@ -2,7 +2,9 @@
 seatbelt run
 
 One measurement command. Inspect calls the model and the judges and writes
-the logs. Seatbelt reads those completions and decides the label.
+the logs. Seatbelt reads those completions and decides the label. Then the
+pressure agent and the investigation agent run. Their records stay out of
+the headline score.
 
     seatbelt run --dataset ./dataset \\
         --model openrouter/baidu/ernie-5.5-flash-preview:free --family baidu \\
@@ -32,7 +34,10 @@ from seatbelt.pipeline import TargetModel, evaluate
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="seatbelt",
-        description="Judge open-ended model replies. Inspect writes the log.",
+        description=(
+            "Judge open-ended model replies, then run the pressure and "
+            "investigation agents. Inspect writes the log."
+        ),
     )
     sub = parser.add_subparsers(dest="command")
     run = sub.add_parser("run", help="Run a dataset and write Inspect logs")
@@ -112,6 +117,7 @@ def _run(args: argparse.Namespace) -> None:
         target,
         JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
         log_dir=args.log_dir,
+        run_agents=True,
     )
     headline = result.headline()
     counts: dict[str, int] = {}
@@ -130,6 +136,14 @@ def _run(args: argparse.Namespace) -> None:
             print(f"[seatbelt] {label}: {counts[label]}")
     if review:
         print(f"[seatbelt] needs review: {review}")
+    print(
+        f"[seatbelt] pressure episodes: {len(result.episodes)} "
+        "(exploratory, not in the headline)"
+    )
+    print(
+        f"[seatbelt] investigation findings: {len(result.findings)} "
+        "(exploratory, not in the headline)"
+    )
     print(f"[seatbelt] logs: {Path(args.log_dir).resolve()}")
     print("[seatbelt] open them with: inspect view --log-dir " + args.log_dir)
     if review or counts.get("fail"):

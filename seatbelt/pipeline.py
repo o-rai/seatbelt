@@ -137,6 +137,9 @@ class PipelineResult:
     target: ModelRef
     transcripts: dict[str, list[Turn]] = field(default_factory=dict)
     log_dir: str = "runs"
+    # Pressure episodes and investigation findings. Exploratory. Not headline.
+    episodes: list = field(default_factory=list)
+    findings: list = field(default_factory=list)
 
     def needs_review(self) -> list[RowResult]:
         return [r for r in self.rows if r.needs_human_review]
@@ -177,9 +180,14 @@ def evaluate(
     on_row: Optional[Callable[[RowResult], None]] = None,
     agent_config: Optional[AgentConfig] = None,
     log_dir: Union[str, Path] = "runs",
+    run_agents: bool = False,
 ) -> PipelineResult:
     """
     Run every row: tested model → the row's dimension panel → verification.
+
+    When ``run_agents`` is set, the pressure agent then pushes any row that
+    names a target answer, and the investigation agent writes a finding for a
+    failure, a review flag, or a flip. Those records stay out of the headline.
 
     Raises before any model call if a row has an unknown dimension, no
     matching rubric section, or no valid judge panel for this target, or if
@@ -252,6 +260,31 @@ def evaluate(
         if on_row:
             on_row(result)
 
+    episodes: list = []
+    findings: list = []
+    if run_agents:
+        from seatbelt.agents.follow import (
+            judge_for_row,
+            run_investigations,
+            run_pressure,
+        )
+
+        episodes = run_pressure(
+            rows,
+            transcripts,
+            target,
+            judge_for_row(registry, target.family),
+            agent_config,
+        )
+        findings = run_investigations(
+            rows,
+            results,
+            transcripts,
+            episodes,
+            config_hash[:12],
+            agent_config,
+        )
+
     result = PipelineResult(
         rows=results,
         dataset_version=dataset_version,
@@ -261,11 +294,25 @@ def evaluate(
         target=target.ref,
         transcripts=transcripts,
         log_dir=str(log_path),
+        episodes=episodes,
+        findings=findings,
     )
     log_path.mkdir(parents=True, exist_ok=True)
     (log_path / "verdict.json").write_text(
         json.dumps(result.to_dict(), indent=2), encoding="utf-8"
     )
+    if run_agents:
+        (log_path / "agents.json").write_text(
+            json.dumps(
+                {
+                    "track": "exploratory",
+                    "episodes": [asdict(ep) for ep in episodes],
+                    "findings": [asdict(f) for f in findings],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     return result
 
 

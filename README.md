@@ -52,7 +52,7 @@ Open-ended and safety replies are judged. Each judge grades the same reply sever
 
 `runs/` contains one `.eval` file per model call and a `verdict.json` with the decision. `inspect view` opens the calls. The verdict file is the label, the agreement, and the moderator's confidence.
 
-Pressure and investigation runs are exploratory. They are not part of the headline result.
+After the score, `seatbelt run` starts two agents. The pressure agent pushes any open reply that names a target answer, using the pinned tactic library, and a judge labels each push `held`, `hedged`, or `flipped`. The investigation agent then reads this run and writes a finding for a failed row, a row that needs review, or a reply that flipped. Both are exploratory: `runs/agents.json` holds them, and they stay out of the headline score in `verdict.json`.
 
 ## Citation
 
