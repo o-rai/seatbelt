@@ -30,16 +30,19 @@ OPENROUTER_API_KEY=your-key
 ```bash
 seatbelt run \
   --dataset ./dataset \
-  --model openrouter/google/gemma-4-26b-a4b-it:free \
-  --family google \
-  --judge openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free \
-  --judge openrouter/baidu/ernie-5.5-flash-preview:free \
+  --model openrouter/baidu/ernie-5.5-flash-preview:free \
+  --family baidu \
   --log-dir runs
 
 inspect view --log-dir runs
 ```
 
-Judges are free models on [OpenRouter](https://openrouter.ai/). Inspect's model string is `openrouter/<lab>/<model>:free`, and the family is the lab in that id. `openrouter/google/...` is family `google`, so it cannot judge a Google model, and two Nvidia models cannot sit on the same panel. `openrouter/free` is rejected: it picks a different model on every call, so the panel would not be stable.
+The two judges are free models on [OpenRouter](https://openrouter.ai/). Omitting `--judge` uses them:
+
+- `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` (family `nvidia`)
+- `openrouter/google/gemma-4-31b-it:free` (family `google`)
+
+`openrouter/google/gemma-4-26b-a4b-it:free` is the same Google family. Pass it with `--judge` in place of the 31B model when you want the smaller Gemma. Do not pass both Gemma models: a lab can fill only one seat. The model under test cannot be Nvidia or Google, or one of those seats is dropped and the run stops. A bare `:free` id such as `nvidia/nemotron-3-ultra-550b-a55b:free` is accepted and sent to Inspect as `openrouter/...`. `openrouter/free` is rejected: it picks a different model on every call.
 
 `--family` is the family of the model under test. A judge from that family is not used. The first two remaining families are the panel. A third family, when you pass one, is the moderator. A fourth is used only when the moderator's confidence is below 0.7.
 

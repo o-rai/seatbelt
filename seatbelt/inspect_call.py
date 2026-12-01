@@ -19,6 +19,27 @@ ChatFn = Callable[[list[Message]], str]
 CompleteFn = Callable[[str, str, dict], str]
 ModelRef = Union[str, Any]
 
+# The two judges. Families differ, so each can grade the other lab's model.
+# gemma-4-26b-a4b-it:free is the same Google family as the 31B judge. Pass it
+# with --judge in place of the 31B model. Do not pass both.
+DEFAULT_JUDGE_MODELS = (
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    "openrouter/google/gemma-4-31b-it:free",
+)
+ALTERNATE_GOOGLE_JUDGE = "openrouter/google/gemma-4-26b-a4b-it:free"
+
+
+def inspect_model_id(model: str) -> str:
+    """Turn a bare OpenRouter ``:free`` id into the Inspect model string.
+
+    ``nvidia/nemotron-3-ultra-550b-a55b:free`` becomes
+    ``openrouter/nvidia/nemotron-3-ultra-550b-a55b:free``.
+    """
+    model = model.strip()
+    if model.endswith(":free") and not model.startswith("openrouter/"):
+        return "openrouter/" + model
+    return model
+
 
 def openrouter_family(model: str) -> str | None:
     """The lab behind an OpenRouter model string.

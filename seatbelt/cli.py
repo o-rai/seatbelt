@@ -5,9 +5,7 @@ One measurement command. Inspect calls the model and the judges and writes
 the logs. Seatbelt reads those completions and decides the label.
 
     seatbelt run --dataset ./dataset \\
-        --model openrouter/google/gemma-4-26b-a4b-it:free --family google \\
-        --judge openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free \\
-        --judge openrouter/baidu/ernie-5.5-flash-preview:free \\
+        --model openrouter/baidu/ernie-5.5-flash-preview:free --family baidu \\
         --log-dir runs
 
     inspect view --log-dir runs
@@ -20,7 +18,13 @@ import sys
 from pathlib import Path
 
 from seatbelt.datasets import DatasetConfig, load_dataset
-from seatbelt.inspect_call import openrouter_family, require_family
+from seatbelt.inspect_call import (
+    ALTERNATE_GOOGLE_JUDGE,
+    DEFAULT_JUDGE_MODELS,
+    inspect_model_id,
+    openrouter_family,
+    require_family,
+)
 from seatbelt.judging.registry import JudgeModel, JudgeRegistry
 from seatbelt.pipeline import TargetModel, evaluate
 
@@ -39,7 +43,8 @@ def main() -> None:
         help=(
             "Inspect model string for the model under test. "
             "A free OpenRouter model looks like "
-            "openrouter/google/gemma-4-26b-a4b-it:free."
+            "openrouter/baidu/ernie-5.5-flash-preview:free. "
+            "It cannot be nvidia or google: those labs are the default judges."
         ),
     )
     run.add_argument(
@@ -50,12 +55,15 @@ def main() -> None:
     run.add_argument(
         "--judge",
         action="append",
-        required=True,
+        default=None,
         help=(
-            "One judge. Repeat for each. "
-            "Pass family=model, or an OpenRouter id and the family is the lab "
-            "in that id (openrouter/nvidia/... is family nvidia). "
-            "A specific :free model is required. openrouter/free is not one model."
+            "One judge. Repeat for each. Omit this to use "
+            + ", ".join(DEFAULT_JUDGE_MODELS)
+            + ". "
+            + ALTERNATE_GOOGLE_JUDGE
+            + " can replace the Gemma 31B judge. "
+            "Passing --judge replaces the defaults, so pass both judges. "
+            "A bare :free id is accepted and prefixed with openrouter/."
         ),
     )
     run.add_argument("--log-dir", default="runs", help="Where Inspect writes the logs")
@@ -73,11 +81,17 @@ def main() -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
+    args.model = inspect_model_id(args.model)
     try:
         require_family(args.model, args.family)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    judges = [_parse_judge(spec) for spec in args.judge]
+    specs = list(args.judge) if args.judge else list(DEFAULT_JUDGE_MODELS)
+    judges = [_parse_judge(spec) for spec in specs]
+    print(
+        "[seatbelt] judges: "
+        + ", ".join(f"{judge.family}={judge.inspect_model}" for judge in judges)
+    )
     if len({j.family for j in judges}) < 2:
         raise SystemExit("Pass at least two judges from different families.")
     dataset = load_dataset(
@@ -127,9 +141,9 @@ def _run(args: argparse.Namespace) -> None:
 def _parse_judge(spec: str) -> JudgeModel:
     if "=" in spec:
         family, model = spec.split("=", 1)
-        family, model = family.strip(), model.strip()
+        family, model = family.strip(), inspect_model_id(model)
     else:
-        family, model = "", spec.strip()
+        family, model = "", inspect_model_id(spec)
     inferred = openrouter_family(model)
     if not family:
         family = inferred or ""

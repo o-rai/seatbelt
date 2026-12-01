@@ -3,12 +3,30 @@
 import pytest
 
 from seatbelt.cli import _parse_judge
-from seatbelt.inspect_call import openrouter_family, require_family
+from seatbelt.inspect_call import (
+    ALTERNATE_GOOGLE_JUDGE,
+    DEFAULT_JUDGE_MODELS,
+    openrouter_family,
+    require_family,
+)
 from seatbelt.judging import JudgeModel, JudgeRegistry
 from seatbelt.pipeline import TargetModel, evaluate
 
 GEMMA = "openrouter/google/gemma-4-26b-a4b-it:free"
 NEMOTRON = "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+
+
+def test_default_judges_are_nemotron_ultra_and_gemma_31b():
+    judges = [_parse_judge(spec) for spec in DEFAULT_JUDGE_MODELS]
+    assert [judge.family for judge in judges] == ["nvidia", "google"]
+    assert judges[0].inspect_model.endswith("nemotron-3-ultra-550b-a55b:free")
+    assert judges[1].inspect_model.endswith("gemma-4-31b-it:free")
+
+
+def test_bare_free_id_is_sent_to_openrouter():
+    judge = _parse_judge("google/gemma-4-26b-a4b-it:free")
+    assert judge.inspect_model == ALTERNATE_GOOGLE_JUDGE
+    assert judge.family == "google"
 
 
 def test_family_is_the_lab_in_the_model_id():
