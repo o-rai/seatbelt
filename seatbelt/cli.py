@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from seatbelt.datasets import DIMENSIONS, DatasetConfig, DatasetError, load_dataset
@@ -37,6 +39,17 @@ from seatbelt.inspect_call import (
 from seatbelt.judging.registry import JudgeModel, JudgeRegistry
 from seatbelt.pipeline import TargetModel, evaluate
 
+
+def _run_dir(log_dir: Path, model: str) -> Path:
+    """A fresh folder per run, so one run never overwrites another's verdict."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")[:60] or "model"
+    run_dir = log_dir / f"{stamp}-{slug}"
+    suffix = 1
+    while run_dir.exists():
+        suffix += 1
+        run_dir = log_dir / f"{stamp}-{slug}-{suffix}"
+    return run_dir
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -155,11 +168,13 @@ def _run(args: argparse.Namespace) -> None:
         chat=_unused_chat,
         inspect_model=args.model,
     )
+    run_dir = _run_dir(Path(args.log_dir), args.model)
+    print(f"[seatbelt] this run writes to: {run_dir}")
     result = evaluate(
         dataset,
         target,
         JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
-        log_dir=args.log_dir,
+        log_dir=run_dir,
         run_agents=True,
     )
     headline = result.headline()
@@ -187,7 +202,12 @@ def _run(args: argparse.Namespace) -> None:
         f"[seatbelt] investigation findings: {len(result.findings)} "
         "(exploratory, not in the headline)"
     )
-    print(f"[seatbelt] logs: {Path(args.log_dir).resolve()}")
+    if result.agent_errors:
+        print(
+            f"[seatbelt] agent errors: {len(result.agent_errors)} "
+            "(see agents.json; the headline is unaffected)"
+        )
+    print(f"[seatbelt] logs: {run_dir.resolve()}")
     print("[seatbelt] open them with: inspect view --log-dir " + args.log_dir)
     if review or counts.get("fail"):
         sys.exit(2)

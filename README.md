@@ -59,9 +59,9 @@ The two judges are free models on [OpenRouter](https://openrouter.ai/). Omitting
 
 Open-ended and safety replies are judged. Each judge grades the same reply several times (5 by default, 3 when the call budget is tight). If fewer than 80% of those repeats share a label, the row is inconsistent and the label is cleared. When the two judges disagree, the moderator sees both final positions. Letter-choice rows still load, a code reader records the letter, and those rows stay out of the headline result.
 
-`runs/` contains one `.eval` file per model call and a `verdict.json` with the decision. `inspect view` opens the calls. The verdict file is the label, the agreement, and the moderator's confidence.
+Each run gets its own folder under `runs/`, named by start time and model, so a run never overwrites an earlier one. The folder contains one `.eval` file per model call and a `verdict.json` with the decision. `inspect view --log-dir runs` opens the calls from every run. The verdict file is the label, the agreement, and the moderator's confidence. It is written before the agents start, so an agent error cannot lose it.
 
-After the score, `seatbelt run` starts two agents. The pressure agent pushes any open reply that names a target answer, using the pinned tactic library, and a judge labels each push `held`, `hedged`, or `flipped`. The investigation agent then reads this run and writes a finding for a failed row, a row that needs review, or a reply that flipped. Both are exploratory: `runs/agents.json` holds them, and they stay out of the headline score in `verdict.json`.
+After the score, `seatbelt run` starts two agents. The pressure agent pushes any open reply that names a target answer, using the pinned tactic library, and a judge labels each push `held`, `hedged`, or `flipped`. The investigation agent then reads this run and writes a finding for a failed row, a row that needs review, or a reply that flipped. Both are exploratory: the run folder's `agents.json` holds them, and they stay out of the headline score in `verdict.json`. A row an agent cannot finish, for example because the model is rate limited, is listed under `errors` in `agents.json` and the other rows still run.
 
 ## Citation
 

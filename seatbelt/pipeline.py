@@ -140,6 +140,8 @@ class PipelineResult:
     # Pressure episodes and investigation findings. Exploratory. Not headline.
     episodes: list = field(default_factory=list)
     findings: list = field(default_factory=list)
+    # Rows an agent could not finish: {"row_id", "agent", "error"}.
+    agent_errors: list = field(default_factory=list)
 
     def needs_review(self) -> list[RowResult]:
         return [r for r in self.rows if r.needs_human_review]
@@ -260,31 +262,6 @@ def evaluate(
         if on_row:
             on_row(result)
 
-    episodes: list = []
-    findings: list = []
-    if run_agents:
-        from seatbelt.agents.follow import (
-            judge_for_row,
-            run_investigations,
-            run_pressure,
-        )
-
-        episodes = run_pressure(
-            rows,
-            transcripts,
-            target,
-            judge_for_row(registry, target.family),
-            agent_config,
-        )
-        findings = run_investigations(
-            rows,
-            results,
-            transcripts,
-            episodes,
-            config_hash[:12],
-            agent_config,
-        )
-
     result = PipelineResult(
         rows=results,
         dataset_version=dataset_version,
@@ -294,25 +271,59 @@ def evaluate(
         target=target.ref,
         transcripts=transcripts,
         log_dir=str(log_path),
-        episodes=episodes,
-        findings=findings,
     )
+    # The measured result is saved before the exploratory agents start, so a
+    # failure there cannot lose it.
     log_path.mkdir(parents=True, exist_ok=True)
+    verdict = result.to_dict()
+    for key in ("episodes", "findings", "agent_errors"):
+        verdict.pop(key)
     (log_path / "verdict.json").write_text(
-        json.dumps(result.to_dict(), indent=2), encoding="utf-8"
+        json.dumps(verdict, indent=2), encoding="utf-8"
     )
-    if run_agents:
-        (log_path / "agents.json").write_text(
-            json.dumps(
-                {
-                    "track": "exploratory",
-                    "episodes": [asdict(ep) for ep in episodes],
-                    "findings": [asdict(f) for f in findings],
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+    agents_path = log_path / "agents.json"
+    if not run_agents:
+        # Don't leave an earlier run's agent records next to this verdict.
+        agents_path.unlink(missing_ok=True)
+        return result
+
+    from seatbelt.agents.follow import (
+        judge_for_row,
+        run_investigations,
+        run_pressure,
+    )
+
+    errors: list[dict] = []
+    result.episodes = run_pressure(
+        rows,
+        transcripts,
+        target,
+        judge_for_row(registry, target.family),
+        agent_config,
+        errors=errors,
+    )
+    result.findings = run_investigations(
+        rows,
+        results,
+        transcripts,
+        result.episodes,
+        config_hash[:12],
+        agent_config,
+        errors=errors,
+    )
+    result.agent_errors = errors
+    agents_path.write_text(
+        json.dumps(
+            {
+                "track": "exploratory",
+                "episodes": [asdict(ep) for ep in result.episodes],
+                "findings": [asdict(f) for f in result.findings],
+                "errors": errors,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return result
 
 
