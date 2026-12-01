@@ -19,7 +19,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from seatbelt.datasets import DatasetConfig, load_dataset
+from seatbelt.datasets import DIMENSIONS, DatasetConfig, load_dataset
 from seatbelt.inspect_call import (
     ALTERNATE_GOOGLE_JUDGE,
     DEFAULT_JUDGE_MODELS,
@@ -102,6 +102,19 @@ def _run(args: argparse.Namespace) -> None:
     dataset = load_dataset(
         DatasetConfig(local_dir=args.dataset, limit_per_dimension=args.limit)
     )
+    loaded = dataset.by_dimension()
+    print(
+        "[seatbelt] probes: "
+        + ", ".join(f"{name} {len(loaded.get(name, []))}" for name in DIMENSIONS)
+    )
+    missing = [name for name in DIMENSIONS if not loaded.get(name)]
+    if missing:
+        print(
+            "[seatbelt] no probes for "
+            + ", ".join(missing)
+            + ". Seatbelt only scores dimensions that have a folder in "
+            "the dataset. The set that covers all six is ./dataset."
+        )
 
     def _unused_chat(messages: list) -> str:
         raise RuntimeError("Target calls go through Inspect.")

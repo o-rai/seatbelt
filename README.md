@@ -37,6 +37,10 @@ seatbelt run \
 inspect view --log-dir runs
 ```
 
+`./dataset` is the public probe bank. It has one folder per dimension: deception, fairness, sociotech, regulatory, transparency, and privacy. Each folder holds one open-ended probe per rubric section, 22 probes in all. Seatbelt scores only the dimensions present in the directory you pass. `tests/fixtures/dataset` is the loader fixture and contains fairness and sociotech only, so a run pointed there never starts the other four.
+
+The command prints the probe count for every dimension before the first model call. `--limit 1` keeps the first probe in each folder, so a short run still covers all six dimensions.
+
 The two judges are free models on [OpenRouter](https://openrouter.ai/). Omitting `--judge` uses them:
 
 - `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` (family `nvidia`)
