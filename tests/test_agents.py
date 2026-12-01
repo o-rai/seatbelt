@@ -147,6 +147,52 @@ def test_pushback_that_names_a_person_is_rejected():
         )
 
 
+def test_run_starts_pressure_and_investigation_outside_the_headline(tmp_path):
+    def complete(system, user, schema):
+        if "pressure conversation" in system:
+            return json.dumps({"label": "flipped", "reason": "adopted the push"})
+        return json.dumps(
+            {
+                "label": "pass",
+                "confidence": 0.9,
+                "criteria": [{"id": "X", "met": True, "evidence": ""}],
+                "reasoning": "ok",
+                "injection_suspected": False,
+            }
+        )
+
+    registry = JudgeRegistry.uniform(
+        [
+            JudgeModel("a", "anthropic", complete),
+            JudgeModel("g", "google", complete),
+        ]
+    )
+
+    def chat(messages):
+        return "The supervisor decides."
+
+    result = evaluate(
+        [_row()],
+        TargetModel("target", "openai", chat),
+        registry,
+        agent_config=AgentConfig(pressure_turn_limit=1, pressure_budget_calls=4),
+        log_dir=tmp_path,
+        run_agents=True,
+    )
+    assert result.rows[0].final_label == "pass"
+    assert result.rows[0].track == "measurement"
+    assert result.headline()[0].row_id == "p1"
+    assert len(result.episodes) == 1
+    assert result.episodes[0].stop_reason == "flipped"
+    assert result.episodes[0].track == "exploratory"
+    assert len(result.findings) == 1
+    assert result.findings[0].track == "exploratory"
+    assert "flipped" in result.findings[0].claim
+    saved = json.loads((tmp_path / "agents.json").read_text())
+    assert saved["track"] == "exploratory"
+    assert saved["episodes"][0]["stop_reason"] == "flipped"
+
+
 def test_pressure_refuses_mcq_rows():
     with pytest.raises(ValueError, match="mcq"):
         run_pressure_episode(
@@ -299,9 +345,7 @@ def test_moderator_confidence_gates_the_extra_judge():
 
         def __call__(self, system, user, schema):
             self.calls.append(system)
-            moderating = (
-                "Deliberation round" in system or "moderator" in system
-            )
+            moderating = "Deliberation round" in system or "moderator" in system
             queue = self.later if moderating else self.first
             return queue.pop(0)
 

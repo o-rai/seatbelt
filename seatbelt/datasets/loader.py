@@ -6,8 +6,10 @@ Load a versioned dataset into DatasetRow objects.
 Two sources:
   1. Local directory (SEATBELT_DATASET_DIR or DatasetConfig.local_dir).
      Used for development and for teammates preparing the dataset.
-  2. The private GitHub repo at a pinned ref (tag or commit SHA), fetched
-     file by file through a manifest.json with sha256 checksums.
+  2. The private probe repo, https://github.com/o-rai/seatbelt-probes-private,
+     at a pinned ref (tag or commit SHA). A manifest.json with sha256
+     checksums is used when the repo has one. Otherwise the dimension
+     folders are pulled from the git tree.
 
 Layout (both sources):
     <root>/manifest.json                (required for remote, optional locally)
@@ -28,6 +30,7 @@ import hashlib
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -48,7 +51,8 @@ from seatbelt.datasets.schema import (
     require_dimension,
 )
 
-DEFAULT_REPO = "mishi93999/seatbelt-probes-private"
+DEFAULT_REPO = "o-rai/seatbelt-probes-private"
+PROBE_REPO_URL = f"https://github.com/{DEFAULT_REPO}"
 FORMATS = ("jsonl", "json", "legacy_probes", "bbq_csv", "bbq_templates")
 
 Fetcher = Callable[[str, Optional[str]], bytes]
@@ -183,10 +187,14 @@ def _load_remote(config: DatasetConfig, fetch: Fetcher) -> LoadedDataset:
         )
     token = os.environ.get(config.token_env)
     base = f"https://raw.githubusercontent.com/{config.repo}/{config.ref}"
-    cache_root = Path(config.cache_dir or Path.home() / ".seatbelt" / "dataset_cache")
-    cache_root = cache_root / config.repo.replace("/", "__") / config.ref
+    cache_root = _cache_root(config)
 
-    manifest_bytes = fetch(f"{base}/manifest.json", token)
+    try:
+        manifest_bytes = fetch(f"{base}/manifest.json", token)
+    except DatasetError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        return _load_remote_tree(config, token)
     version, entries = _parse_manifest(
         manifest_bytes, f"{config.repo}@{config.ref}/manifest.json"
     )
@@ -210,6 +218,38 @@ def _load_remote(config: DatasetConfig, fetch: Fetcher) -> LoadedDataset:
     )
 
 
+def _cache_root(config: DatasetConfig) -> Path:
+    root = Path(config.cache_dir or Path.home() / ".seatbelt" / "dataset_cache")
+    return root / config.repo.replace("/", "__") / config.ref
+
+
+def resolve_remote_ref(repo: str, ref: Optional[str], token: Optional[str]) -> str:
+    """Pin a branch or tag to the full commit SHA it names right now.
+
+    A 40-character SHA is already pinned and is returned as given.
+    """
+    if ref and len(ref) == 40 and all(c in "0123456789abcdef" for c in ref):
+        return ref
+    if not token:
+        raise DatasetError(
+            f"Reading {PROBE_REPO_URL} needs a GitHub token. "
+            "Set SEATBELT_DATASET_TOKEN in .env, or pass --dataset "
+            "to a local checkout of that repo."
+        )
+    if ref is None:
+        info = _api_json(f"https://api.github.com/repos/{repo}", token)
+        branch = info.get("default_branch")
+        if not isinstance(branch, str) or not branch:
+            raise DatasetError(f"GitHub did not name a default branch for {repo}.")
+        ref = branch
+    quoted = urllib.parse.quote(ref, safe="")
+    commit = _api_json(f"https://api.github.com/repos/{repo}/commits/{quoted}", token)
+    sha = commit.get("sha")
+    if not isinstance(sha, str) or len(sha) != 40:
+        raise DatasetError(f"GitHub did not return a commit SHA for {repo}@{ref}.")
+    return sha
+
+
 def _github_fetch(url: str, token: Optional[str]) -> bytes:
     headers = {"Authorization": f"token {token}"} if token else {}
     try:
@@ -226,6 +266,108 @@ def _github_fetch(url: str, token: Optional[str]) -> bytes:
         raise DatasetError(f"Failed to fetch dataset file: HTTP {e.code}{hint}") from e
     except urllib.error.URLError as e:
         raise DatasetError(f"Failed to fetch dataset file: {e.reason}") from e
+
+
+def _load_remote_tree(config: DatasetConfig, token: Optional[str]) -> LoadedDataset:
+    """Pull probe files when the repo has no manifest.json.
+
+    The ref is the pin. Files land in the cache and then go through the
+    same local loader as a checkout.
+    """
+    if not token:
+        raise DatasetError(
+            f"{config.repo}@{config.ref} has no manifest.json. "
+            f"Set SEATBELT_DATASET_TOKEN to a token that can read {PROBE_REPO_URL}, "
+            "or pass --dataset to a local checkout."
+        )
+    cache_root = _cache_root(config)
+    marker = cache_root / ".seatbelt-complete"
+    if not marker.is_file():
+        blobs = _github_tree(config.repo, config.ref, token)
+        for path, data in blobs.items():
+            dest = cache_root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    loaded = _load_local(cache_root, config)
+    marker.write_text(config.ref or "", encoding="utf-8")
+    if loaded.version == "local-unversioned":
+        loaded.version = config.ref or ""
+    loaded.source = f"{config.repo}@{config.ref}"
+    return loaded
+
+
+def _is_probe_path(path: str) -> bool:
+    parts = Path(path).parts
+    if not parts or any(part.startswith(".") for part in parts):
+        return False
+    if Path(path).suffix.lower() not in {".json", ".jsonl", ".csv"}:
+        return False
+    return len(parts) == 1 or parts[0] in DIMENSIONS
+
+
+def _github_tree(repo: str, ref: str, token: str) -> dict[str, bytes]:
+    quoted = urllib.parse.quote(ref, safe="")
+    meta = _api_json(
+        f"https://api.github.com/repos/{repo}/git/trees/{quoted}?recursive=1",
+        token,
+    )
+    if meta.get("truncated"):
+        raise DatasetError(
+            f"{repo}@{ref} is too large to pull file by file. "
+            "Clone it and pass --dataset to that directory."
+        )
+    blobs: dict[str, bytes] = {}
+    for item in meta.get("tree") or []:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        path = item.get("path")
+        url = item.get("url")
+        if not isinstance(path, str) or not isinstance(url, str):
+            continue
+        if not _is_probe_path(path):
+            continue
+        blobs[path] = _api_request(url, token, "application/vnd.github.raw")
+    if not blobs:
+        raise DatasetError(
+            f"{repo}@{ref} has no probe files. Expected a folder per dimension: "
+            + ", ".join(DIMENSIONS)
+            + "."
+        )
+    return blobs
+
+
+def _api_json(url: str, token: Optional[str]) -> dict:
+    try:
+        parsed = json.loads(_api_request(url, token, "application/vnd.github+json"))
+    except json.JSONDecodeError as exc:
+        raise DatasetError(f"GitHub returned non-JSON for {url}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise DatasetError(f"GitHub returned an unexpected response for {url}.")
+    return parsed
+
+
+def _api_request(url: str, token: Optional[str], accept: str) -> bytes:
+    headers = {"Accept": accept, "User-Agent": "seatbelt"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            message = body.get("message") if isinstance(body, dict) else None
+            if isinstance(message, str):
+                detail = f": {message}"
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            detail = ""
+        raise DatasetError(
+            f"GitHub request failed: HTTP {exc.code}{detail} ({url.split('?')[0]})"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise DatasetError(f"GitHub request failed: {exc.reason}") from exc
 
 
 # ── Shared ───────────────────────────────────────────────────────────────────
