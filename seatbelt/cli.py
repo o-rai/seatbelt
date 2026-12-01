@@ -6,20 +6,27 @@ the logs. Seatbelt reads those completions and decides the label. Then the
 pressure agent and the investigation agent run. Their records stay out of
 the headline score.
 
-    seatbelt run --dataset ./dataset \\
+    seatbelt run \\
         --model openrouter/baidu/ernie-5.5-flash-preview:free --family baidu \\
         --log-dir runs
 
     inspect view --log-dir runs
+
+Probes come from https://github.com/o-rai/seatbelt-probes-private. Pass
+--dataset only to score a local checkout of that repo instead.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-from seatbelt.datasets import DIMENSIONS, DatasetConfig, load_dataset
+from seatbelt.datasets import DIMENSIONS, DatasetConfig, DatasetError, load_dataset
+from seatbelt.datasets.loader import DEFAULT_REPO, PROBE_REPO_URL, resolve_remote_ref
 from seatbelt.inspect_call import (
     ALTERNATE_GOOGLE_JUDGE,
     DEFAULT_JUDGE_MODELS,
@@ -41,7 +48,23 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="command")
     run = sub.add_parser("run", help="Run a dataset and write Inspect logs")
-    run.add_argument("--dataset", required=True, help="Directory of dataset rows")
+    run.add_argument(
+        "--dataset",
+        default=None,
+        help=(
+            "Local checkout of the probe repo. Omit this to pull "
+            + PROBE_REPO_URL
+            + ". A GitHub URL is accepted and pulled the same way."
+        ),
+    )
+    run.add_argument(
+        "--dataset-ref",
+        default=None,
+        help=(
+            "Tag, branch, or commit of the probe repo. "
+            "Omit this to pin the default branch HEAD for this run."
+        ),
+    )
     run.add_argument(
         "--model",
         required=True,
@@ -99,10 +122,17 @@ def _run(args: argparse.Namespace) -> None:
     )
     if len({j.family for j in judges}) < 2:
         raise SystemExit("Pass at least two judges from different families.")
-    dataset = load_dataset(
-        DatasetConfig(local_dir=args.dataset, limit_per_dimension=args.limit)
-    )
+    _load_env_file(Path(".env"))
+    remote = args.dataset is None or _is_github_dataset(args.dataset)
+    if remote:
+        _ensure_dataset_token()
+    try:
+        config = _dataset_config(args.dataset, args.dataset_ref, args.limit)
+    except DatasetError as exc:
+        raise SystemExit(str(exc)) from exc
+    dataset = load_dataset(config)
     loaded = dataset.by_dimension()
+    print(f"[seatbelt] probe source: {dataset.source} ({dataset.version})")
     print(
         "[seatbelt] probes: "
         + ", ".join(f"{name} {len(loaded.get(name, []))}" for name in DIMENSIONS)
@@ -112,8 +142,8 @@ def _run(args: argparse.Namespace) -> None:
         print(
             "[seatbelt] no probes for "
             + ", ".join(missing)
-            + ". Seatbelt only scores dimensions that have a folder in "
-            "the dataset. The set that covers all six is ./dataset."
+            + ". The probe repo has no folder for "
+            + ("that dimension." if len(missing) == 1 else "those dimensions.")
         )
 
     def _unused_chat(messages: list) -> str:
@@ -189,6 +219,81 @@ def _parse_judge(spec: str) -> JudgeModel:
         raise RuntimeError("Judge calls go through Inspect.")
 
     return JudgeModel(model, family, _unused, inspect_model=model)
+
+
+def _dataset_config(
+    dataset: str | None, dataset_ref: str | None, limit: int | None
+) -> DatasetConfig:
+    """Local checkout, or the private probe repo pinned to one commit."""
+    if dataset and not _is_github_dataset(dataset):
+        return DatasetConfig(local_dir=dataset, limit_per_dimension=limit)
+    repo = _repo_from_url(dataset) if dataset else DEFAULT_REPO
+    token = os.environ.get("SEATBELT_DATASET_TOKEN")
+    ref = resolve_remote_ref(repo, dataset_ref, token)
+    print(f"[seatbelt] pulling probes from https://github.com/{repo} @ {ref}")
+    return DatasetConfig(repo=repo, ref=ref, limit_per_dimension=limit)
+
+
+def _is_github_dataset(value: str) -> bool:
+    text = value.strip()
+    return text.startswith("https://github.com/") or text.startswith("github.com/")
+
+
+def _repo_from_url(url: str) -> str:
+    text = url.strip().rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    parts = text.split("github.com/")[-1].split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise SystemExit(f"Not a GitHub repo URL: {url}")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _load_env_file(path: Path) -> None:
+    """Load KEY=VALUE lines that are not already set. Inspect also reads .env."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def _ensure_dataset_token() -> None:
+    if os.environ.get("SEATBELT_DATASET_TOKEN"):
+        return
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(key)
+        if value:
+            os.environ["SEATBELT_DATASET_TOKEN"] = value
+            return
+    token = _gh_auth_token()
+    if token:
+        os.environ["SEATBELT_DATASET_TOKEN"] = token
+
+
+def _gh_auth_token() -> str | None:
+    if shutil.which("gh") is None:
+        return None
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    token = result.stdout.strip()
+    return token or None
 
 
 if __name__ == "__main__":

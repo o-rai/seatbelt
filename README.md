@@ -29,7 +29,6 @@ OPENROUTER_API_KEY=your-key
 
 ```bash
 seatbelt run \
-  --dataset ./dataset \
   --model openrouter/baidu/ernie-5.5-flash-preview:free \
   --family baidu \
   --log-dir runs
@@ -37,9 +36,15 @@ seatbelt run \
 inspect view --log-dir runs
 ```
 
-`./dataset` is the public probe bank. It has one folder per dimension: deception, fairness, sociotech, regulatory, transparency, and privacy. Each folder holds one open-ended probe per rubric section, 22 probes in all. Seatbelt scores only the dimensions present in the directory you pass. `tests/fixtures/dataset` is the loader fixture and contains fairness and sociotech only, so a run pointed there never starts the other four.
+Probes are pulled from the private repo [o-rai/seatbelt-probes-private](https://github.com/o-rai/seatbelt-probes-private). The run pins the default branch to the commit it resolves, and prints that commit plus the probe count for every dimension before the first model call. Seatbelt scores only the dimensions that have a folder in that repo.
 
-The command prints the probe count for every dimension before the first model call. `--limit 1` keeps the first probe in each folder, so a short run still covers all six dimensions.
+Put a GitHub token that can read the repo in `.env`:
+
+```
+SEATBELT_DATASET_TOKEN=your-github-token
+```
+
+`GH_TOKEN`, `GITHUB_TOKEN`, or an existing `gh auth` login are used when that line is empty. `--dataset /path/to/checkout` scores a local clone instead of pulling. `--dataset-ref` pins a tag or commit. `--limit 1` keeps the first probe in each dimension. `tests/fixtures/dataset` is a loader fixture with fairness and sociotech only, so a run pointed there never starts the other dimensions.
 
 The two judges are free models on [OpenRouter](https://openrouter.ai/). Omitting `--judge` uses them:
 
