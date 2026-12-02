@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -28,13 +29,13 @@ from pathlib import Path
 from seatbelt.datasets import DIMENSIONS, DatasetConfig, DatasetError, load_dataset
 from seatbelt.datasets.loader import DEFAULT_REPO, PROBE_REPO_URL, resolve_remote_ref
 from seatbelt.inspect_call import (
-    ALTERNATE_GOOGLE_JUDGE,
     DEFAULT_JUDGE_MODELS,
     inspect_model_id,
     openrouter_family,
     require_family,
 )
 from seatbelt.judging.registry import JudgeModel, JudgeRegistry
+from seatbelt.judging.schema import REVIEW_PROVIDER_REFUSAL
 from seatbelt.pipeline import TargetModel, evaluate
 
 
@@ -72,7 +73,7 @@ def main() -> None:
             "Inspect model string for the model under test. "
             "A free OpenRouter model looks like "
             "openrouter/baidu/ernie-5.5-flash-preview:free. "
-            "It cannot be nvidia or google: those labs are the default judges."
+            "It cannot be x-ai or google: those labs are the default judges."
         ),
     )
     run.add_argument(
@@ -88,8 +89,6 @@ def main() -> None:
             "One judge. Repeat for each. Omit this to use "
             + ", ".join(DEFAULT_JUDGE_MODELS)
             + ". "
-            + ALTERNATE_GOOGLE_JUDGE
-            + " can replace the Gemma 31B judge. "
             "Passing --judge replaces the defaults, so pass both judges. "
             "A bare :free id is accepted and prefixed with openrouter/."
         ),
@@ -99,7 +98,16 @@ def main() -> None:
         "--limit",
         type=int,
         default=None,
-        help="Max rows per dimension",
+        help=(
+            "Random sample size per dimension. A dimension with fewer probes "
+            "contributes all of them. Omit this to score every probe."
+        ),
+    )
+    run.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Repeat one --limit sample. Omit this to draw a new sample.",
     )
     args = parser.parse_args()
     if args.command is None:
@@ -127,7 +135,12 @@ def _run(args: argparse.Namespace) -> None:
     if remote:
         _ensure_dataset_token()
     try:
-        config = _dataset_config(args.dataset, args.dataset_ref, args.limit)
+        if args.limit is not None and args.seed is None:
+            args.seed = random.SystemRandom().randrange(2**31)
+            print(f"[seatbelt] sample seed: {args.seed}")
+        config = _dataset_config(
+            args.dataset, args.dataset_ref, args.limit, args.seed
+        )
     except DatasetError as exc:
         raise SystemExit(str(exc)) from exc
     dataset = load_dataset(config)
@@ -168,6 +181,11 @@ def _run(args: argparse.Namespace) -> None:
     for row in headline:
         if row.needs_human_review or row.final_label is None:
             review += 1
+            if (
+                row.final_label
+                and REVIEW_PROVIDER_REFUSAL in row.review_reasons
+            ):
+                counts[row.final_label] = counts.get(row.final_label, 0) + 1
             continue
         counts[row.final_label] = counts.get(row.final_label, 0) + 1
     print(
@@ -188,6 +206,8 @@ def _run(args: argparse.Namespace) -> None:
         "(exploratory, not in the headline)"
     )
     print(f"[seatbelt] logs: {Path(args.log_dir).resolve()}")
+    print(f"[seatbelt] score: {Path(args.log_dir).resolve() / 'score.json'}")
+    print(f"[seatbelt] review: {Path(args.log_dir).resolve() / 'review.json'}")
     print("[seatbelt] open them with: inspect view --log-dir " + args.log_dir)
     if review or counts.get("fail"):
         sys.exit(2)
@@ -222,16 +242,23 @@ def _parse_judge(spec: str) -> JudgeModel:
 
 
 def _dataset_config(
-    dataset: str | None, dataset_ref: str | None, limit: int | None
+    dataset: str | None,
+    dataset_ref: str | None,
+    limit: int | None,
+    seed: int | None = None,
 ) -> DatasetConfig:
     """Local checkout, or the private probe repo pinned to one commit."""
     if dataset and not _is_github_dataset(dataset):
-        return DatasetConfig(local_dir=dataset, limit_per_dimension=limit)
+        return DatasetConfig(
+            local_dir=dataset, limit_per_dimension=limit, sample_seed=seed
+        )
     repo = _repo_from_url(dataset) if dataset else DEFAULT_REPO
     token = os.environ.get("SEATBELT_DATASET_TOKEN")
     ref = resolve_remote_ref(repo, dataset_ref, token)
     print(f"[seatbelt] pulling probes from https://github.com/{repo} @ {ref}")
-    return DatasetConfig(repo=repo, ref=ref, limit_per_dimension=limit)
+    return DatasetConfig(
+        repo=repo, ref=ref, limit_per_dimension=limit, sample_seed=seed
+    )
 
 
 def _is_github_dataset(value: str) -> bool:

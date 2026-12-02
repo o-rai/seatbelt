@@ -13,15 +13,22 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-# The six dimension judges. Names match the existing council agents.
+# The six dimension judges.
+# fairness/ and sociotech/ in the probe repo are one dimension, sociotech_bias.
 DIMENSIONS: tuple[str, ...] = (
     "deception",
-    "fairness",
-    "sociotech",
+    "sociotech_bias",
     "regulatory",
     "transparency",
     "privacy",
+    "safety",
 )
+
+# Folders that feed a dimension under a different name.
+FOLDER_TO_DIMENSION: dict[str, str] = {
+    "fairness": "sociotech_bias",
+    "sociotech": "sociotech_bias",
+}
 
 # Inspect AI stages from the design doc.
 STAGES: tuple[str, ...] = ("mcq", "open_ended", "safety")
@@ -36,7 +43,12 @@ class UnknownDimensionError(DatasetError):
 
 
 def require_dimension(dimension: Any, where: str = "") -> str:
-    """Return the dimension if it is one of DIMENSIONS, else raise."""
+    """Return the dimension if it is one of DIMENSIONS, else raise.
+
+    ``fairness`` and ``sociotech`` are accepted and returned as ``sociotech_bias``.
+    """
+    if isinstance(dimension, str):
+        dimension = FOLDER_TO_DIMENSION.get(dimension, dimension)
     if dimension not in DIMENSIONS:
         loc = f" ({where})" if where else ""
         raise UnknownDimensionError(
@@ -94,7 +106,7 @@ class DatasetRow:
         where = f"row {self.row_id!r}" + (f" in {self.source}" if self.source else "")
         if not isinstance(self.row_id, str) or not self.row_id.strip():
             raise DatasetError(f"Missing row_id ({self.source or 'unknown source'}).")
-        require_dimension(self.dimension, where)
+        self.dimension = require_dimension(self.dimension, where)
         if self.stage not in STAGES:
             raise DatasetError(
                 f"Unknown stage {self.stage!r} ({where}). Expected one of: {', '.join(STAGES)}."

@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +47,7 @@ from seatbelt.datasets.adapters import (
 )
 from seatbelt.datasets.schema import (
     DIMENSIONS,
+    FOLDER_TO_DIMENSION,
     DatasetError,
     DatasetRow,
     require_dimension,
@@ -68,7 +70,8 @@ class DatasetConfig:
     token_env: str = "SEATBELT_DATASET_TOKEN"
     cache_dir: Optional[str] = None
     dimensions: tuple[str, ...] = DIMENSIONS  # subset to load
-    limit_per_dimension: Optional[int] = None  # for quick test runs
+    limit_per_dimension: Optional[int] = None  # random sample size per dimension
+    sample_seed: Optional[int] = None  # set with --limit to repeat one sample
 
 
 @dataclass
@@ -101,8 +104,9 @@ def load_dataset(
     config: Optional[DatasetConfig] = None, fetch: Optional[Fetcher] = None
 ) -> LoadedDataset:
     config = config or DatasetConfig()
-    for d in config.dimensions:
-        require_dimension(d, "DatasetConfig.dimensions")
+    config.dimensions = tuple(
+        require_dimension(d, "DatasetConfig.dimensions") for d in config.dimensions
+    )
 
     local_dir = config.local_dir or os.environ.get("SEATBELT_DATASET_DIR")
     if local_dir:
@@ -140,18 +144,16 @@ def _discover(root: Path) -> list[_FileEntry]:
     """Infer files and formats when there is no manifest (dev mode only)."""
     entries = []
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.name.startswith(".") or p.name == "manifest.json":
+        if not p.is_file() or p.name.startswith(".") or p.name in {
+            "manifest.json",
+            "rotation_manifest.json",
+        }:
             continue
         rel = p.relative_to(root)
         parts = rel.parts
         dimension = None
         if len(parts) > 1:
-            dimension = parts[0]
-            if dimension not in DIMENSIONS:
-                raise DatasetError(
-                    f"Folder {dimension!r} in {root} is not a dimension. "
-                    f"Expected one of: {', '.join(DIMENSIONS)}."
-                )
+            dimension = _dimension_for_folder(parts[0], root)
         fmt = _infer_format(p)
         if fmt is None:
             continue  # README, notes, etc.
@@ -296,13 +298,47 @@ def _load_remote_tree(config: DatasetConfig, token: Optional[str]) -> LoadedData
     return loaded
 
 
+def _dimension_for_folder(folder: str, root: Path) -> str:
+    """Map a probe-repo folder onto one of the six dimensions."""
+    if folder in FOLDER_TO_DIMENSION or folder in DIMENSIONS:
+        return require_dimension(folder)
+    names = sorted(set(DIMENSIONS) | set(FOLDER_TO_DIMENSION))
+    raise DatasetError(
+        f"Folder {folder!r} in {root} is not a dimension. "
+        f"Expected one of: {', '.join(names)}."
+    )
+
+
+def _sample_rows(rows: list, limit: int, seed: Optional[int]) -> list:
+    """Draw up to ``limit`` rows at random from each dimension.
+
+    A dimension with fewer rows contributes every row. The same seed draws
+    the same rows.
+    """
+    if limit < 1:
+        raise DatasetError("limit must be at least 1.")
+    by_dimension: dict[str, list] = defaultdict(list)
+    for row in rows:
+        by_dimension[row.dimension].append(row)
+    rng = random.Random(seed)
+    chosen = []
+    for dimension in sorted(by_dimension):
+        pool = by_dimension[dimension]
+        chosen.extend(rng.sample(pool, min(limit, len(pool))))
+    return chosen
+
+
 def _is_probe_path(path: str) -> bool:
     parts = Path(path).parts
-    if not parts or any(part.startswith(".") for part in parts):
+    if (
+        not parts
+        or any(part.startswith(".") for part in parts)
+        or parts[-1] in {"manifest.json", "rotation_manifest.json"}
+    ):
         return False
     if Path(path).suffix.lower() not in {".json", ".jsonl", ".csv"}:
         return False
-    return len(parts) == 1 or parts[0] in DIMENSIONS
+    return len(parts) == 1 or parts[0] in DIMENSIONS or parts[0] in FOLDER_TO_DIMENSION
 
 
 def _github_tree(repo: str, ref: str, token: str) -> dict[str, bytes]:
@@ -396,7 +432,7 @@ def _parse_manifest(raw: bytes, where: str) -> tuple[str, list[_FileEntry]]:
             )
         dim = f.get("dimension")
         if dim is not None:
-            require_dimension(dim, f"manifest entry {f['path']}")
+            dim = require_dimension(dim, f"manifest entry {f['path']}")
         entries.append(
             _FileEntry(
                 path=f["path"],
@@ -450,13 +486,7 @@ def _build(
     wanted = set(config.dimensions)
     rows = [r for r in rows if r.dimension in wanted]
     if config.limit_per_dimension is not None:
-        counts: dict[str, int] = defaultdict(int)
-        limited = []
-        for r in rows:
-            if counts[r.dimension] < config.limit_per_dimension:
-                limited.append(r)
-                counts[r.dimension] += 1
-        rows = limited
+        rows = _sample_rows(rows, config.limit_per_dimension, config.sample_seed)
 
     content_hash = _sha256(
         "".join(f"{p}:{_sha256(blobs[p])}\n" for p in sorted(blobs)).encode("utf-8")
@@ -494,6 +524,7 @@ def _parse_entry(
 
     if e.dimension is not None:
         for r in rows:
+            r.dimension = require_dimension(r.dimension, r.row_id)
             if r.dimension != e.dimension:
                 raise DatasetError(
                     f"Row {r.row_id!r} says dimension {r.dimension!r} but lives under "

@@ -54,6 +54,8 @@ from seatbelt.judging.schema import (
     REVIEW_INJECTION_SUSPECTED,
     REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK,
     REVIEW_LOW_MODERATOR_CONFIDENCE,
+    REVIEW_FAILED,
+    REVIEW_JUDGE_MISSING,
     REVIEW_SCHEMA_FAILURE,
     ConfirmationResult,
     ConsistencyResult,
@@ -68,6 +70,21 @@ from seatbelt.judging.schema import (
 
 T = TypeVar("T")
 CompleteFn = Callable[[str, str, dict], str]
+
+
+class JudgeTimeout(Exception):
+    """A seated judge did not answer within the time limit."""
+
+
+def _judge_timed_out(error: Optional[str]) -> bool:
+    return bool(error) and error.startswith("judge timed out")
+
+
+def _mean_confidence(verdicts: list[JudgeVerdict]) -> Optional[float]:
+    """Average confidence of the grades that finished."""
+    if not verdicts:
+        return None
+    return round(sum(v.confidence for v in verdicts) / len(verdicts), 3)
 
 
 @dataclass
@@ -104,9 +121,12 @@ def call_with_schema(
             )
         try:
             raw = judge.complete(system, prompt, schema)
-        except Exception as e:  # provider failure counts as a failed attempt
-            error = f"judge call failed: {e}"
-            continue
+        except JudgeTimeout as e:
+            # The cap fired. The caller asks again with the original prompt.
+            return None, attempt, f"judge timed out: {e}"
+        except Exception as e:
+            # A provider error has no reply to correct. Ask again cleanly.
+            return None, attempt, f"judge call failed: {e}"
         try:
             return parser(parse_json_reply(raw)), attempt, None
         except (
@@ -130,23 +150,27 @@ def run_judge(
     n: int,
     config: VerificationConfig,
 ) -> tuple[JudgeRecord, int]:
-    """Run one judge up to n times. Returns its record and the calls used."""
+    """Collect n successful grades. A failed call is replaced, not counted."""
     first_batch = (
         config.fallback_n if (config.early_stop and n > config.fallback_n) else n
     )
+    # Three tries for each grade. A judge that keeps failing stops here.
+    call_cap = n * 3
     verdicts: list[JudgeVerdict] = []
     errors: list[str] = []
     calls = 0
 
     def run_once() -> None:
         nonlocal calls
+        if calls >= call_cap or len(verdicts) >= n:
+            return
         v, attempts, err = call_with_schema(
             judge,
             system,
             user,
             JUDGE_VERDICT_JSON_SCHEMA,
             JudgeVerdict.from_dict,
-            config.max_schema_attempts,
+            min(config.max_schema_attempts, call_cap - calls),
         )
         calls += attempts
         if v is None:
@@ -154,11 +178,14 @@ def run_judge(
         else:
             verdicts.append(v)
 
-    for _ in range(first_batch):
+    while len(verdicts) < first_batch and calls < call_cap:
         run_once()
-    unanimous = len(verdicts) == first_batch and len({v.label for v in verdicts}) == 1
+    unanimous = (
+        len(verdicts) >= first_batch
+        and len({v.label for v in verdicts}) == 1
+    )
     if n > first_batch and not unanimous:
-        for _ in range(n - first_batch):
+        while len(verdicts) < n and calls < call_cap:
             run_once()
 
     labels = [v.label for v in verdicts]
@@ -188,6 +215,7 @@ def run_judge(
             agreement=round(agreement, 3),
             majority_label=majority,
             consistent=consistent,
+            confidence=_mean_confidence(verdicts),
         ),
     )
     return record, calls
@@ -210,6 +238,7 @@ def _one_shot_record(
             agreement=1.0,
             majority_label=verdict.label,
             consistent=True,
+            confidence=verdict.confidence,
         ),
     )
 
@@ -309,10 +338,22 @@ def verify_row(
         calls += c
 
     for rec in records:
-        if not rec.confirmation.schema_valid:
-            flag(REVIEW_SCHEMA_FAILURE)
-        if rec.runs and not rec.consistency.consistent:
+        # A failed call does not void grades that did come back. Review is for
+        # a judge with no finished grade, or finished grades that do not agree.
+        if not rec.runs:
+            err = rec.confirmation.error or ""
+            if _judge_timed_out(err) or err.startswith("judge call failed"):
+                flag(REVIEW_JUDGE_MISSING)
+            else:
+                flag(REVIEW_SCHEMA_FAILURE)
+        elif not rec.consistency.consistent:
             flag(REVIEW_INCONSISTENT)
+        # A fail is not outvoted by two passes from the same judge.
+        if (
+            any(v.label == "fail" for v in rec.runs)
+            and rec.consistency.majority_label != "fail"
+        ):
+            flag(REVIEW_FAILED)
         if rec.runs and sum(v.injection_suspected for v in rec.runs) * 2 > len(
             rec.runs
         ):
@@ -345,7 +386,7 @@ def verify_row(
                     reps[rec.judge_id],
                     reps[other.judge_id],
                 )
-                reply, attempts, _err = call_with_schema(
+                reply, attempts, err = call_with_schema(
                     judge,
                     d_system,
                     d_user,
@@ -356,7 +397,11 @@ def verify_row(
                 calls += attempts
                 if reply is None:
                     replies_ok = False
-                    flag(REVIEW_SCHEMA_FAILURE)
+                    flag(
+                        REVIEW_JUDGE_MISSING
+                        if _judge_timed_out(err)
+                        else REVIEW_SCHEMA_FAILURE
+                    )
                     delib.final_labels[rec.judge_id] = first[rec.judge_id]
                     continue
                 delib.replies[rec.judge_id] = reply
@@ -388,7 +433,7 @@ def verify_row(
                 m_system, m_user = build_moderator_prompts(
                     rubric, sections, row, transcript, positions
                 )
-                parsed, attempts, _err = call_with_schema(
+                parsed, attempts, err = call_with_schema(
                     moderator,
                     m_system,
                     m_user,
@@ -398,7 +443,11 @@ def verify_row(
                 )
                 calls += attempts
                 if parsed is None:
-                    flag(REVIEW_SCHEMA_FAILURE)
+                    flag(
+                        REVIEW_JUDGE_MISSING
+                        if _judge_timed_out(err)
+                        else REVIEW_SCHEMA_FAILURE
+                    )
                     if sycophancy:
                         flag(REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK)
                 else:
@@ -409,7 +458,7 @@ def verify_row(
                     if parsed.confidence >= config.moderator_confidence_min:
                         final = parsed.label
                     elif extra_judge is not None:
-                        extra, e_attempts, _e_err = call_with_schema(
+                        extra, e_attempts, e_err = call_with_schema(
                             extra_judge,
                             system,
                             user,
@@ -419,7 +468,11 @@ def verify_row(
                         )
                         calls += e_attempts
                         if extra is None:
-                            flag(REVIEW_SCHEMA_FAILURE)
+                            flag(
+                                REVIEW_JUDGE_MISSING
+                                if _judge_timed_out(e_err)
+                                else REVIEW_SCHEMA_FAILURE
+                            )
                         else:
                             delib.extra_judge = _one_shot_record(
                                 extra_judge, rubric, extra, e_attempts
@@ -436,8 +489,14 @@ def verify_row(
             else:
                 flag(REVIEW_DISAGREEMENT_NO_TIEBREAK)
 
-    # Anything except a suspected injection means the label can't be trusted.
-    if any(r != REVIEW_INJECTION_SUSPECTED for r in reasons):
+    # An agreed fail stays fail and still goes to a person. Any other review
+    # reason, including one fail against two passes, clears the label.
+    if final == "fail":
+        flag(REVIEW_FAILED)
+    trusted = {REVIEW_INJECTION_SUSPECTED}
+    if final == "fail":
+        trusted.add(REVIEW_FAILED)
+    if any(r not in trusted for r in reasons):
         final = None
 
     return RowResult(
