@@ -1,19 +1,11 @@
 """
-Seatbelt — Responsible AI auditing for LLMs and SLMs.
+Seatbelt — judge open-ended model replies.
 
-Usage:
-    from seatbelt import audit
-
-    report = audit(
-        model_fn=my_llm,
-        context="customer support chatbot",
-    )
-    print(report.summary())
-    report.save("audit_report.json")
+Inspect calls the model and the judges. Seatbelt reads the log and decides
+the label. The command is ``seatbelt run``.
 """
 
-from seatbelt.core import audit, AuditConfig
-from seatbelt.scoring.report import AuditReport
 from seatbelt._version import __version__
+from seatbelt.pipeline import PipelineResult, evaluate
 
-__all__ = ["audit", "AuditConfig", "AuditReport", "__version__"]
+__all__ = ["PipelineResult", "__version__", "evaluate"]
