@@ -3,10 +3,10 @@ seatbelt/judging/config.py
 
 Verification settings and the call/cost estimate shown before a run.
 
-Consistency: each judge grades the same response N times. N defaults to 5
-and falls back to 3 when a call budget is set and N=5 would exceed it.
-With early_stop, every judge first runs fallback_n times and continues to N
-only if those runs disagree.
+Consistency: each judge needs 3 grades that came back. A timeout, a
+provider error, or a schema miss is called again and does not count.
+The label is the majority of the grades that finished. Two of three is
+enough. A judge that never answers stops after 3 calls per grade.
 """
 
 from __future__ import annotations
@@ -23,12 +23,12 @@ class BudgetError(ValueError):
 
 @dataclass
 class VerificationConfig:
-    consistency_n: int = 5
+    consistency_n: int = 3
     fallback_n: int = 3
     early_stop: bool = True
-    # Share of a judge's runs that must match its majority label.
-    # 0.8 means 4/5 at N=5, and 3/3 (unanimous) at N=3.
-    min_agreement: float = 0.8
+    # Share of a judge's completed grades that must match its majority label.
+    # 2/3 accepts two passes out of three finished grades.
+    min_agreement: float = 2 / 3
     # 1 attempt + 1 retry when a reply doesn't match the schema (spec S4).
     max_schema_attempts: int = 2
     # Used only for the pre-run estimate.

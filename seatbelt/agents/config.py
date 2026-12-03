@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass
 class AgentConfig:
-    tactic_library_version: str = "1.0.0"
+    tactic_library_version: str = "1.1.0"
     router_rules_version: str = "1.0.0"
     pressure_turn_limit: int = 5
     pressure_budget_calls: int = 15

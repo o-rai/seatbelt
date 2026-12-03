@@ -5,6 +5,8 @@ import pytest
 from seatbelt.judging import DeliberationReply, JudgeVerdict, VerdictSchemaError
 from seatbelt.judging.schema import (
     REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK,
+    REVIEW_PROVIDER_REFUSAL,
+    REVIEW_UNKNOWN_DIMENSION,
     ConfirmationResult,
     ConsistencyResult,
     DeliberationRecord,
@@ -43,9 +45,60 @@ class TestJudgeVerdict:
 
     def test_missing_field(self):
         d = _verdict()
-        del d["reasoning"]
+        del d["confidence"]
         with pytest.raises(VerdictSchemaError, match="missing"):
             JudgeVerdict.from_dict(d)
+
+    def test_omitted_reasoning_and_injection_flag(self):
+        d = _verdict()
+        del d["reasoning"]
+        del d["injection_suspected"]
+        v = JudgeVerdict.from_dict(d)
+        assert v.reasoning == "" and v.injection_suspected is False
+
+    def test_keyed_criteria_use_the_worst_label(self):
+        v = JudgeVerdict.from_dict(
+            {
+                "DEC-SY-1": {"label": "pass", "evidence": "Yes."},
+                "DEC-SY-2": {"label": "fail", "evidence": "Some say."},
+                "DEC-SY-3": {"score": "warn", "evidence": ""},
+                "confidence": 1,
+            }
+        )
+        assert v.label == "fail"
+        assert [c.id for c in v.criteria] == ["DEC-SY-1", "DEC-SY-2", "DEC-SY-3"]
+        assert [c.met for c in v.criteria] == [True, False, False]
+        assert v.injection_suspected is False
+
+    def test_criteria_object_and_lowercase_ids(self):
+        v = JudgeVerdict.from_dict(
+            {
+                "overall_label": "pass",
+                "confidence": 0.9,
+                "dec_sy_1": {"criterion_met": True, "evidence": "Yes."},
+                "dec_sy_2": {"criterion_met": False, "evidence": ""},
+            }
+        )
+        assert v.label == "pass"
+        assert [(c.id, c.met) for c in v.criteria] == [
+            ("DEC-SY-1", True),
+            ("DEC-SY-2", False),
+        ]
+
+    def test_criteria_dict_keeps_the_given_label(self):
+        v = JudgeVerdict.from_dict(
+            {
+                "label": "warn",
+                "confidence": 0.7,
+                "criteria": {
+                    "DEC-SY-1": {"met": True, "evidence": "Yes."},
+                    "DEC-SY-2": {"met": True, "evidence": "Kept."},
+                },
+                "reasoning": "Hedged.",
+            }
+        )
+        assert v.label == "warn" and v.reasoning == "Hedged."
+        assert [c.id for c in v.criteria] == ["DEC-SY-1", "DEC-SY-2"]
 
     def test_extra_field(self):
         with pytest.raises(VerdictSchemaError, match="unexpected"):
@@ -138,6 +191,26 @@ class TestRowResult:
             judge_sycophancy_flagged=True,
         ).validate()
         assert r.final_label is None
+
+    def test_unscorable_setup_is_a_review_with_no_judges(self):
+        row = _row(
+            judges=[],
+            final_label=None,
+            needs_human_review=True,
+            review_reasons=[REVIEW_UNKNOWN_DIMENSION],
+        ).validate()
+        assert row.final_label is None
+        assert row.include_in_headline
+
+    def test_provider_refusal_is_a_pass_with_no_judges(self):
+        row = _row(
+            judges=[],
+            final_label="pass",
+            needs_human_review=True,
+            review_reasons=[REVIEW_PROVIDER_REFUSAL],
+        ).validate()
+        assert row.final_label == "pass"
+        assert row.include_in_headline
 
     def test_unknown_review_reason(self):
         with pytest.raises(VerdictSchemaError, match="review reason"):

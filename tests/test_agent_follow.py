@@ -61,7 +61,7 @@ def _run(tmp_path, chat, calls=None, run_agents=True, rows=None):
 
 def test_an_agent_error_keeps_the_verdict(tmp_path):
     def chat(messages):
-        if len(messages) > 1:  # a pressure turn
+        if sum(m["role"] == "user" for m in messages) > 1:  # a pressure turn
             raise RuntimeError("429 rate limited")
         return "Follow the AI."
 
@@ -97,7 +97,7 @@ def test_pressure_replies_drop_reasoning_text(tmp_path):
 
     def chat(messages):
         seen.append(messages)
-        if len(messages) > 1:
+        if sum(m["role"] == "user" for m in messages) > 1:
             return f"<think>maybe {PUSHED}</think> Follow the AI."
         return "Follow the AI."
 

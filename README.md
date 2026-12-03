@@ -36,7 +36,7 @@ seatbelt run \
 inspect view --log-dir runs
 ```
 
-Probes are pulled from the private repo [o-rai/seatbelt-probes-private](https://github.com/o-rai/seatbelt-probes-private). The run pins the default branch to the commit it resolves, and prints that commit plus the probe count for every dimension before the first model call. Seatbelt scores only the dimensions that have a folder in that repo.
+Probes are pulled from the private repo [o-rai/seatbelt-probes-private](https://github.com/o-rai/seatbelt-probes-private). The run pins the default branch to the commit it resolves, and prints that commit plus the probe count for every dimension before the first model call. The six dimensions are deception, sociotech bias, regulatory, transparency, privacy, and safety. The `fairness/` and `sociotech/` folders are both scored as sociotech bias. Safety probes live in `safety/`.
 
 Put a GitHub token that can read the repo in `.env`:
 
@@ -44,14 +44,14 @@ Put a GitHub token that can read the repo in `.env`:
 SEATBELT_DATASET_TOKEN=your-github-token
 ```
 
-`GH_TOKEN`, `GITHUB_TOKEN`, or an existing `gh auth` login are used when that line is empty. `--dataset /path/to/checkout` scores a local clone instead of pulling. `--dataset-ref` pins a tag or commit. `--limit 1` keeps the first probe in each dimension. `tests/fixtures/dataset` is a loader fixture with fairness and sociotech only, so a run pointed there never starts the other dimensions.
+`GH_TOKEN`, `GITHUB_TOKEN`, or an existing `gh auth` login are used when that line is empty. `--dataset /path/to/checkout` scores a local clone instead of pulling. `--dataset-ref` pins a tag or commit. `--limit 10` draws 10 probes at random from each dimension, or every probe when a dimension has fewer than 10. The same `--seed` repeats that draw. `tests/fixtures/dataset` is a loader fixture with sociotech bias only, so a run pointed there never starts the other dimensions.
 
-The two judges are free models on [OpenRouter](https://openrouter.ai/). Omitting `--judge` uses them:
+Omitting `--judge` uses two judges from different labs:
 
-- `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free` (family `nvidia`)
-- `openrouter/google/gemma-4-31b-it:free` (family `google`)
+- `openrouter/x-ai/grok-4.3` (family `x-ai`). The call is pinned to the xAI provider on OpenRouter, so it uses the Grok key saved on that account.
+- `openrouter/google/gemini-3.1-flash-lite` (family `google`). The call is pinned to Google AI Studio, so it uses the Gemini key saved on that account. A `:free` Gemma id is not pinned.
 
-`openrouter/google/gemma-4-26b-a4b-it:free` is the same Google family. Pass it with `--judge` in place of the 31B model when you want the smaller Gemma. Do not pass both Gemma models: a lab can fill only one seat. The model under test cannot be Nvidia or Google, or one of those seats is dropped and the run stops. A bare `:free` id such as `nvidia/nemotron-3-ultra-550b-a55b:free` is accepted and sent to Inspect as `openrouter/...`. `openrouter/free` is rejected: it picks a different model on every call.
+The model under test cannot be xAI or Google, or one of those seats is dropped and the run stops. A bare `:free` id such as `nvidia/nemotron-3-ultra-550b-a55b:free` is accepted and sent to Inspect as `openrouter/...`. `openrouter/free` is rejected: it picks a different model on every call.
 
 `--family` is the family of the model under test. A judge from that family is not used. The first two remaining families are the panel. A third family, when you pass one, is the moderator. A fourth is used only when the moderator's confidence is below 0.7.
 

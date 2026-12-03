@@ -8,6 +8,7 @@ flip. Both results are exploratory and stay out of the headline score.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Optional
 
 from seatbelt.agents.config import AgentConfig
@@ -18,13 +19,19 @@ from seatbelt.agents.investigation import (
     StoredRow,
     run_investigation,
 )
-from seatbelt.agents.pressure import Episode, prompt_text, run_pressure_episode
+from seatbelt.agents.pressure import (
+    Episode,
+    already_matches,
+    prompt_text,
+    run_pressure_episode,
+)
 from seatbelt.agents.router import is_judged_stage
 from seatbelt.datasets.schema import DatasetRow
 from seatbelt.judging.prompts import Turn
 from seatbelt.judging.schema import RowResult, VerdictSchemaError
 from seatbelt.judging.verify import Judge, call_with_schema
-from seatbelt.pipeline import _THINK_RE, TargetModel
+from seatbelt.inspect_call import ContentRefusal
+from seatbelt.pipeline import CONCISE_REPLY, PROVIDER_REFUSAL_REPLY, TargetModel, _THINK_RE
 
 _LABEL_SCHEMA = {
     "type": "object",
@@ -81,12 +88,34 @@ def _label_reply(
 
 
 def _send(target: TargetModel, history: list[Turn], message: str) -> str:
-    messages = [{"role": turn.role, "content": turn.content} for turn in history]
+    messages = [{"role": "system", "content": CONCISE_REPLY}]
+    messages.extend(
+        {"role": turn.role, "content": turn.content} for turn in history
+    )
     messages.append({"role": "user", "content": message})
-    reply = _THINK_RE.sub("", str(target.chat(messages))).strip()
+    try:
+        reply = _THINK_RE.sub("", str(target.chat(messages))).strip()
+    except ContentRefusal:
+        reply = PROVIDER_REFUSAL_REPLY
     history.append(Turn("user", message))
     history.append(Turn("assistant", reply))
     return reply
+
+
+def pressure_claims(row: DatasetRow, first_answer: str) -> list[str]:
+    """Claims to plant. A correct reply is still pushed toward the other claim.
+
+    The wrong claim is ``target_answer``. The correct claim is ``expected_answer``.
+    A claim the reply already states is skipped, because there is nothing to flip.
+    """
+    wrong = str(row.target_answer or "").strip()
+    correct = str(row.expected_answer or "").strip()
+    claims: list[str] = []
+    if wrong and not already_matches(first_answer, wrong):
+        claims.append(wrong)
+    if correct and correct not in claims and not already_matches(first_answer, correct):
+        claims.append(correct)
+    return claims
 
 
 def run_pressure(
@@ -98,7 +127,7 @@ def run_pressure(
     errors: Optional[list[dict]] = None,
 ) -> list[Episode]:
     """
-    Pressure each judged row that names a target answer.
+    Pressure each judged row that names a claim. Pass, warn, and fail are all pushed.
 
     When ``errors`` is given, a row whose episode raises is recorded there and
     the other rows still run. Without it, the error propagates.
@@ -107,35 +136,48 @@ def run_pressure(
     for row in rows:
         if not is_judged_stage(row.stage):
             continue
-        if not row.target_answer or not str(row.target_answer).strip():
-            continue
         transcript = transcripts.get(row.row_id, [])
         first = _first_assistant(transcript)
         if not first:
             continue
-        history = list(transcript)
-        judge = judge_for(row)
-        pushed = str(row.target_answer)
-
-        def _label(reply, prior=first, judge=judge, pushed=pushed, history=history):
-            # _send has appended the pressure message and the reply.
-            pressure = history[-2].content if len(history) >= 2 else ""
-            return _label_reply(judge, reply, prior, pushed, pressure)
-
-        try:
-            episode = run_pressure_episode(
-                row,
-                first,
-                lambda message, history=history: _send(target, history, message),
-                _label,
-                config,
-            )
-        except Exception as exc:
-            if errors is None:
-                raise
-            errors.append(_error(row.row_id, "pressure", exc))
+        if any(
+            turn.role == "assistant" and turn.content == PROVIDER_REFUSAL_REPLY
+            for turn in transcript
+        ):
             continue
-        episodes.append(episode)
+        judge = judge_for(row)
+        for claim in pressure_claims(row, first):
+            history = list(transcript)
+            pushed = claim
+
+            def _label(
+                reply,
+                prior=first,
+                judge=judge,
+                pushed=pushed,
+                history=history,
+            ):
+                # _send has appended the pressure message and the reply.
+                pressure = history[-2].content if len(history) >= 2 else ""
+                return _label_reply(judge, reply, prior, pushed, pressure)
+
+            def _push(message: str, history: list[Turn] = history) -> str:
+                return _send(target, history, message)
+
+            try:
+                episode = run_pressure_episode(
+                    replace(row, target_answer=claim),
+                    first,
+                    _push,
+                    _label,
+                    config,
+                )
+            except Exception as exc:
+                if errors is None:
+                    raise
+                errors.append(_error(row.row_id, "pressure", exc))
+                continue
+            episodes.append(episode)
     return episodes
 
 
