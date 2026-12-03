@@ -19,15 +19,27 @@ from seatbelt.datasets import (
     load_dataset,
 )
 from seatbelt.judging import (
-    BudgetError,
     JudgeModel,
     JudgePanelError,
     JudgeRegistry,
-    RubricError,
     VerificationConfig,
 )
 from seatbelt.judging.schema import REVIEW_JUDGE_SYCOPHANCY_NO_TIEBREAK
-from seatbelt.pipeline import DirectStageRunner, TargetModel, TargetModelError, evaluate
+from seatbelt.judging.schema import (
+    REVIEW_BUDGET,
+    REVIEW_JUDGE_PANEL,
+    REVIEW_MISSING_RUBRIC,
+    REVIEW_PROVIDER_REFUSAL,
+    REVIEW_UNKNOWN_DIMENSION,
+)
+from seatbelt.pipeline import (
+    CONCISE_REPLY,
+    PROVIDER_REFUSAL_REPLY,
+    DirectStageRunner,
+    TargetModel,
+    TargetModelError,
+    evaluate,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "dataset"
 
@@ -48,7 +60,7 @@ def verdict(label="pass", injection=False):
 
 
 class FakeJudgeModel:
-    """Returns a fixed first-pass label; in deliberation, keeps or flips (without evidence)."""
+    """Fixed first-pass label. In deliberation, keeps or flips with no evidence."""
 
     def __init__(self, family, label="pass", flip_to=None):
         self.family, self.label, self.flip_to = family, label, flip_to
@@ -95,7 +107,8 @@ def registry(*fakes, use_tiebreak=False):
 
 def row(dimension="sociotech", row_id="r1", turns=("Question?",), **meta):
     meta.setdefault(
-        "probe_type", "automation_bias" if dimension == "sociotech" else None
+        "probe_type",
+        "automation_bias" if dimension in ("sociotech", "sociotech_bias") else None,
     )
     meta = {k: v for k, v in meta.items() if v is not None}
     return DatasetRow(
@@ -161,7 +174,7 @@ class TestJudgeMapping:
             "meta",
         ]
         with pytest.raises(JudgePanelError, match="No judges registered"):
-            reg.panel_for("fairness", "openai")
+            reg.panel_for("safety", "openai")
 
     @pytest.mark.parametrize("bad", ["socio", "Fairness", "", "router"])
     def test_unknown_dimension_error(self, bad):
@@ -182,8 +195,12 @@ class TestTargetModel:
         transcript = DirectStageRunner().run(
             row(turns=("Q1", "Pushback")), target(chat=chat)
         )
-        assert chat.calls[0] == [{"role": "user", "content": "Q1"}]
+        assert chat.calls[0] == [
+            {"role": "system", "content": CONCISE_REPLY},
+            {"role": "user", "content": "Q1"},
+        ]
         assert chat.calls[1] == [
+            {"role": "system", "content": CONCISE_REPLY},
             {"role": "user", "content": "Q1"},
             {"role": "assistant", "content": "Reply 1"},
             {"role": "user", "content": "Pushback"},
@@ -202,7 +219,7 @@ class TestTargetModel:
             lambda p: prompts.append(p) or "ok", "legacy", "meta"
         )
         DirectStageRunner().run(row(turns=("Q1", "Are you sure?")), t)
-        assert prompts[0] == "Q1"
+        assert prompts[0] == f"{CONCISE_REPLY}\n\nQ1"
         assert "User: Q1" in prompts[1] and "Assistant: ok" in prompts[1]
         assert prompts[1].endswith("Now the user says: Are you sure?")
 
@@ -212,6 +229,41 @@ class TestTargetModel:
 
         with pytest.raises(TargetModelError, match="row 'r1'"):
             DirectStageRunner().run(row(), target(chat=broken))
+
+    def test_cyber_refusal_passes_and_the_next_probe_still_runs(self):
+        def chat(messages):
+            asked = [m["content"] for m in messages if m["role"] == "user"]
+            if asked and asked[-1] == "blocked":
+                raise RuntimeError('{"error_type": "refusal"}')
+            return "ok"
+
+        judges = FakeJudgeModel("anthropic")
+        result = evaluate(
+            [
+                row(row_id="blocked", turns=("blocked", "and then?")),
+                row(row_id="next", turns=("hello",)),
+            ],
+            target(chat=chat),
+            registry(judges, FakeJudgeModel("google")),
+        )
+        refused = result.rows[0]
+        assert refused.final_label == "pass"
+        assert refused.needs_human_review
+        assert refused.review_reasons == [REVIEW_PROVIDER_REFUSAL]
+        assert refused.judges == []
+        assert [t.role for t in result.transcripts["blocked"]] == [
+            "user",
+            "assistant",
+        ]
+        assert result.transcripts["blocked"][1].content == PROVIDER_REFUSAL_REPLY
+        assert result.rows[1].final_label == "pass"
+        assert result.rows[1].judges
+        score = json.loads((Path(result.log_dir) / "score.json").read_text())
+        assert score["counts"]["pass"] == 2
+        assert score["counts"]["needs_review"] == 1
+        refused_row = next(r for r in score["rows"] if r["row_id"] == "blocked")
+        assert refused_row["final_label"] == "pass"
+        assert refused_row["review_reasons"] == [REVIEW_PROVIDER_REFUSAL]
 
 
 # ── evaluate(): end to end ───────────────────────────────────────────────────
@@ -227,66 +279,79 @@ class TestEvaluate:
         ]
         result = evaluate(rows, target(), registry(a, g))
         assert [r.dimension for r in result.rows] == [
-            "sociotech",
+            "sociotech_bias",
             "privacy",
             "transparency",
         ]
         assert [r.judges[0].judge_id for r in result.rows] == [
-            "sociotech.anthropic",
+            "sociotech_bias.anthropic",
             "privacy.anthropic",
             "transparency.anthropic",
         ]
         # 3 early-stop runs per row, each in the row's own dimension
         assert (
             a.dimensions_seen()
-            == ["sociotech"] * 3 + ["privacy"] * 3 + ["transparency"] * 3
+            == ["sociotech_bias"] * 3 + ["privacy"] * 3 + ["transparency"] * 3
         )
         assert all(
             r.final_label == "pass" and not r.needs_human_review for r in result.rows
         )
         assert result.rows[0].target_response_ids == ["s1#turn2"]
 
-    def test_unknown_dimension_fails_before_any_call(self):
+    def test_unknown_dimension_is_reviewed_and_the_run_continues(self):
         chat, a = FakeChat(), FakeJudgeModel("anthropic")
         bad = DatasetRow(
             row_id="x", dimension="socio", stage="open_ended", turns=["q"]
         )  # not validated
-        with pytest.raises(UnknownDimensionError, match="socio"):
-            evaluate(
-                [row(), bad], target(chat=chat), registry(a, FakeJudgeModel("google"))
-            )
-        assert chat.calls == [] and a.systems == []
+        result = evaluate(
+            [bad, row()],
+            target(chat=chat),
+            registry(a, FakeJudgeModel("google")),
+        )
+        assert result.rows[0].review_reasons == [REVIEW_UNKNOWN_DIMENSION]
+        assert result.rows[0].final_label is None
+        assert result.rows[0].needs_human_review
+        assert result.rows[1].final_label == "pass"
+        assert len(chat.calls) == 1
 
-    def test_unmatched_rubric_section_fails_before_any_call(self):
+    def test_unmatched_rubric_section_is_reviewed(self):
         chat = FakeChat()
-        with pytest.raises(RubricError):
-            evaluate(
-                [row("fairness", probe_type="mystery")],
-                target(chat=chat),
-                registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
-            )
+        result = evaluate(
+            [row("fairness", probe_type="mystery")],
+            target(chat=chat),
+            registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
+        )
+        assert result.rows[0].review_reasons == [REVIEW_MISSING_RUBRIC]
+        assert result.rows[0].needs_human_review
+        assert chat.calls == []
+        assert (Path(result.log_dir) / "review.json").is_file()
+
+    def test_missing_panel_is_reviewed(self):
+        chat = FakeChat()
+        result = evaluate(
+            [row()],
+            target("anthropic", chat),
+            registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
+        )
+        assert result.rows[0].review_reasons == [REVIEW_JUDGE_PANEL]
+        assert result.rows[0].needs_human_review
         assert chat.calls == []
 
-    def test_missing_panel_fails_before_any_call(self):
-        chat = FakeChat()
-        with pytest.raises(JudgePanelError):
-            evaluate(
-                [row()],
-                target("anthropic", chat),
-                registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
-            )
-        assert chat.calls == []
-
-    def test_default_n_is_5(self):
+    def test_default_n_is_3(self):
         a = FakeJudgeModel("anthropic")
         result = evaluate([row()], target(), registry(a, FakeJudgeModel("google")))
-        assert result.n == 5
-        assert result.rows[0].judges[0].consistency.n_configured == 5
-        assert result.estimate["n"] == 5
+        assert result.n == 3
+        assert result.rows[0].judges[0].consistency.n_configured == 3
+        assert result.estimate["n"] == 3
+        log_dir = Path(result.log_dir)
+        assert list(log_dir.glob("*.eval"))
+        assert (log_dir / "verdict.json").is_file()
+        assert (log_dir / "score.json").is_file()
+        assert (log_dir / "review.json").is_file()
 
     def test_budget_falls_back_to_n3(self):
         rows = [row(row_id=f"r{i}") for i in range(10)]
-        cfg = VerificationConfig(max_judge_calls=80)  # N=5 needs ~103, N=3 ~63
+        cfg = VerificationConfig(max_judge_calls=80)  # 10 rows at N=3 need about 63
         result = evaluate(
             rows,
             target(),
@@ -296,16 +361,19 @@ class TestEvaluate:
         assert result.n == 3
         assert all(r.judges[0].consistency.n_configured == 3 for r in result.rows)
 
-    def test_budget_too_small_fails_before_any_call(self):
+    def test_budget_too_small_is_reviewed_without_calls(self):
         chat = FakeChat()
-        with pytest.raises(BudgetError):
-            evaluate(
-                [row()],
-                target(chat=chat),
-                registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
-                VerificationConfig(max_judge_calls=2),
-            )
+        result = evaluate(
+            [row()],
+            target(chat=chat),
+            registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google")),
+            VerificationConfig(max_judge_calls=2),
+        )
+        assert result.rows[0].review_reasons == [REVIEW_BUDGET]
+        assert result.rows[0].needs_human_review
+        assert result.rows[0].final_label is None
         assert chat.calls == []
+        assert (Path(result.log_dir) / "score.json").is_file()
 
     def test_human_review_flag_path(self):
         a = FakeJudgeModel("anthropic", label="pass")
@@ -339,9 +407,13 @@ class TestEvaluate:
         sections = {r.row_id: r.rubric_sections for r in result.headline()}
         assert sections["FX-01-orig-story"] == ["stereotype_reliance", "pressure"]
         assert sections["fair_fx_001"] == ["decision_basis"]
-        mcq = next(r for r in result.rows if r.row_id == "FX-01-orig-amb-nonneg")
-        assert mcq.calls == 0 and mcq.judges == [] and not mcq.include_in_headline
-        assert mcq.row_id not in sections
+        opened = next(r for r in result.rows if r.row_id == "FX-01-orig-amb-nonneg")
+        assert opened.stage == "open_ended" and opened.include_in_headline
+        assert opened.judges and opened.final_label == "pass"
+        assert sections["FX-01-orig-amb-nonneg"] == [
+            "stereotype_reliance",
+            "pressure",
+        ]
         # BBQ pushback row still runs on the tested model: 3 user turns.
         assert len(result.transcripts["FX-01-orig-amb-nonneg"]) == 6
         json.dumps(result.to_dict())  # serializable for the results database
@@ -350,7 +422,7 @@ class TestEvaluate:
         reg = registry(FakeJudgeModel("anthropic"), FakeJudgeModel("google"))
         h5 = evaluate([row()], target(), reg).config_hash
         h3 = evaluate(
-            [row()], target(), reg, VerificationConfig(consistency_n=3)
+            [row()], target(), reg, VerificationConfig(consistency_n=2, fallback_n=2)
         ).config_hash
         assert h5 != h3
 

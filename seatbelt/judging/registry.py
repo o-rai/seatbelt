@@ -36,6 +36,8 @@ class JudgeModel:
     model_id: str
     family: str
     complete: CompleteFn
+    # Inspect model string, when this judge is a provider model rather than a callable.
+    inspect_model: Optional[str] = None
 
 
 @dataclass
@@ -54,10 +56,13 @@ class JudgeRegistry:
     use_tiebreak: bool = False
 
     def __post_init__(self) -> None:
+        canonical: dict[str, list[JudgeModel]] = {}
         for dim, models in self.candidates.items():
-            require_dimension(dim, "JudgeRegistry.candidates")
+            name = require_dimension(dim, "JudgeRegistry.candidates")
             if not models:
-                raise JudgePanelError(f"No judge candidates for dimension {dim!r}.")
+                raise JudgePanelError(f"No judge candidates for dimension {name!r}.")
+            canonical.setdefault(name, []).extend(models)
+        self.candidates = canonical
 
     @classmethod
     def uniform(
@@ -67,7 +72,7 @@ class JudgeRegistry:
         return cls({d: list(models) for d in DIMENSIONS}, use_tiebreak=use_tiebreak)
 
     def panel_for(self, dimension: str, target_family: str) -> Panel:
-        require_dimension(dimension, "panel_for")
+        dimension = require_dimension(dimension, "panel_for")
         if dimension not in self.candidates:
             raise JudgePanelError(f"No judges registered for dimension {dimension!r}.")
 

@@ -8,12 +8,11 @@ on:
 
 jobs:
   test:
-    # ubuntu-latest is 26.04, and actions/setup-python has no CPython 3.9
-    # build for that image. 24.04 still publishes 3.9, which this package requires.
+    # Inspect AI requires Python 3.11. 24.04 has 3.11 and 3.12.
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        python-version: ["3.9", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4

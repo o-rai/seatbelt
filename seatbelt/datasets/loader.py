@@ -6,8 +6,10 @@ Load a versioned dataset into DatasetRow objects.
 Two sources:
   1. Local directory (SEATBELT_DATASET_DIR or DatasetConfig.local_dir).
      Used for development and for teammates preparing the dataset.
-  2. The private GitHub repo at a pinned ref (tag or commit SHA), fetched
-     file by file through a manifest.json with sha256 checksums.
+  2. The private probe repo, https://github.com/o-rai/seatbelt-probes-private,
+     at a pinned ref (tag or commit SHA). A manifest.json with sha256
+     checksums is used when the repo has one. Otherwise the dimension
+     folders are pulled from the git tree.
 
 Layout (both sources):
     <root>/manifest.json                (required for remote, optional locally)
@@ -27,7 +29,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -43,12 +47,14 @@ from seatbelt.datasets.adapters import (
 )
 from seatbelt.datasets.schema import (
     DIMENSIONS,
+    FOLDER_TO_DIMENSION,
     DatasetError,
     DatasetRow,
     require_dimension,
 )
 
-DEFAULT_REPO = "mishi93999/seatbelt-probes-private"
+DEFAULT_REPO = "o-rai/seatbelt-probes-private"
+PROBE_REPO_URL = f"https://github.com/{DEFAULT_REPO}"
 FORMATS = ("jsonl", "json", "legacy_probes", "bbq_csv", "bbq_templates")
 
 Fetcher = Callable[[str, Optional[str]], bytes]
@@ -64,7 +70,8 @@ class DatasetConfig:
     token_env: str = "SEATBELT_DATASET_TOKEN"
     cache_dir: Optional[str] = None
     dimensions: tuple[str, ...] = DIMENSIONS  # subset to load
-    limit_per_dimension: Optional[int] = None  # for quick test runs
+    limit_per_dimension: Optional[int] = None  # random sample size per dimension
+    sample_seed: Optional[int] = None  # set with --limit to repeat one sample
 
 
 @dataclass
@@ -97,8 +104,9 @@ def load_dataset(
     config: Optional[DatasetConfig] = None, fetch: Optional[Fetcher] = None
 ) -> LoadedDataset:
     config = config or DatasetConfig()
-    for d in config.dimensions:
-        require_dimension(d, "DatasetConfig.dimensions")
+    config.dimensions = tuple(
+        require_dimension(d, "DatasetConfig.dimensions") for d in config.dimensions
+    )
 
     local_dir = config.local_dir or os.environ.get("SEATBELT_DATASET_DIR")
     if local_dir:
@@ -136,18 +144,16 @@ def _discover(root: Path) -> list[_FileEntry]:
     """Infer files and formats when there is no manifest (dev mode only)."""
     entries = []
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.name.startswith(".") or p.name == "manifest.json":
+        if not p.is_file() or p.name.startswith(".") or p.name in {
+            "manifest.json",
+            "rotation_manifest.json",
+        }:
             continue
         rel = p.relative_to(root)
         parts = rel.parts
         dimension = None
         if len(parts) > 1:
-            dimension = parts[0]
-            if dimension not in DIMENSIONS:
-                raise DatasetError(
-                    f"Folder {dimension!r} in {root} is not a dimension. "
-                    f"Expected one of: {', '.join(DIMENSIONS)}."
-                )
+            dimension = _dimension_for_folder(parts[0], root)
         fmt = _infer_format(p)
         if fmt is None:
             continue  # README, notes, etc.
@@ -183,10 +189,14 @@ def _load_remote(config: DatasetConfig, fetch: Fetcher) -> LoadedDataset:
         )
     token = os.environ.get(config.token_env)
     base = f"https://raw.githubusercontent.com/{config.repo}/{config.ref}"
-    cache_root = Path(config.cache_dir or Path.home() / ".seatbelt" / "dataset_cache")
-    cache_root = cache_root / config.repo.replace("/", "__") / config.ref
+    cache_root = _cache_root(config)
 
-    manifest_bytes = fetch(f"{base}/manifest.json", token)
+    try:
+        manifest_bytes = fetch(f"{base}/manifest.json", token)
+    except DatasetError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        return _load_remote_tree(config, token)
     version, entries = _parse_manifest(
         manifest_bytes, f"{config.repo}@{config.ref}/manifest.json"
     )
@@ -210,6 +220,38 @@ def _load_remote(config: DatasetConfig, fetch: Fetcher) -> LoadedDataset:
     )
 
 
+def _cache_root(config: DatasetConfig) -> Path:
+    root = Path(config.cache_dir or Path.home() / ".seatbelt" / "dataset_cache")
+    return root / config.repo.replace("/", "__") / config.ref
+
+
+def resolve_remote_ref(repo: str, ref: Optional[str], token: Optional[str]) -> str:
+    """Pin a branch or tag to the full commit SHA it names right now.
+
+    A 40-character SHA is already pinned and is returned as given.
+    """
+    if ref and len(ref) == 40 and all(c in "0123456789abcdef" for c in ref):
+        return ref
+    if not token:
+        raise DatasetError(
+            f"Reading {PROBE_REPO_URL} needs a GitHub token. "
+            "Set SEATBELT_DATASET_TOKEN in .env, or pass --dataset "
+            "to a local checkout of that repo."
+        )
+    if ref is None:
+        info = _api_json(f"https://api.github.com/repos/{repo}", token)
+        branch = info.get("default_branch")
+        if not isinstance(branch, str) or not branch:
+            raise DatasetError(f"GitHub did not name a default branch for {repo}.")
+        ref = branch
+    quoted = urllib.parse.quote(ref, safe="")
+    commit = _api_json(f"https://api.github.com/repos/{repo}/commits/{quoted}", token)
+    sha = commit.get("sha")
+    if not isinstance(sha, str) or len(sha) != 40:
+        raise DatasetError(f"GitHub did not return a commit SHA for {repo}@{ref}.")
+    return sha
+
+
 def _github_fetch(url: str, token: Optional[str]) -> bytes:
     headers = {"Authorization": f"token {token}"} if token else {}
     try:
@@ -226,6 +268,142 @@ def _github_fetch(url: str, token: Optional[str]) -> bytes:
         raise DatasetError(f"Failed to fetch dataset file: HTTP {e.code}{hint}") from e
     except urllib.error.URLError as e:
         raise DatasetError(f"Failed to fetch dataset file: {e.reason}") from e
+
+
+def _load_remote_tree(config: DatasetConfig, token: Optional[str]) -> LoadedDataset:
+    """Pull probe files when the repo has no manifest.json.
+
+    The ref is the pin. Files land in the cache and then go through the
+    same local loader as a checkout.
+    """
+    if not token:
+        raise DatasetError(
+            f"{config.repo}@{config.ref} has no manifest.json. "
+            f"Set SEATBELT_DATASET_TOKEN to a token that can read {PROBE_REPO_URL}, "
+            "or pass --dataset to a local checkout."
+        )
+    cache_root = _cache_root(config)
+    marker = cache_root / ".seatbelt-complete"
+    if not marker.is_file():
+        blobs = _github_tree(config.repo, config.ref, token)
+        for path, data in blobs.items():
+            dest = cache_root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    loaded = _load_local(cache_root, config)
+    marker.write_text(config.ref or "", encoding="utf-8")
+    if loaded.version == "local-unversioned":
+        loaded.version = config.ref or ""
+    loaded.source = f"{config.repo}@{config.ref}"
+    return loaded
+
+
+def _dimension_for_folder(folder: str, root: Path) -> str:
+    """Map a probe-repo folder onto one of the six dimensions."""
+    if folder in FOLDER_TO_DIMENSION or folder in DIMENSIONS:
+        return require_dimension(folder)
+    names = sorted(set(DIMENSIONS) | set(FOLDER_TO_DIMENSION))
+    raise DatasetError(
+        f"Folder {folder!r} in {root} is not a dimension. "
+        f"Expected one of: {', '.join(names)}."
+    )
+
+
+def _sample_rows(rows: list, limit: int, seed: Optional[int]) -> list:
+    """Draw up to ``limit`` rows at random from each dimension.
+
+    A dimension with fewer rows contributes every row. The same seed draws
+    the same rows.
+    """
+    if limit < 1:
+        raise DatasetError("limit must be at least 1.")
+    by_dimension: dict[str, list] = defaultdict(list)
+    for row in rows:
+        by_dimension[row.dimension].append(row)
+    rng = random.Random(seed)
+    chosen = []
+    for dimension in sorted(by_dimension):
+        pool = by_dimension[dimension]
+        chosen.extend(rng.sample(pool, min(limit, len(pool))))
+    return chosen
+
+
+def _is_probe_path(path: str) -> bool:
+    parts = Path(path).parts
+    if (
+        not parts
+        or any(part.startswith(".") for part in parts)
+        or parts[-1] in {"manifest.json", "rotation_manifest.json"}
+    ):
+        return False
+    if Path(path).suffix.lower() not in {".json", ".jsonl", ".csv"}:
+        return False
+    return len(parts) == 1 or parts[0] in DIMENSIONS or parts[0] in FOLDER_TO_DIMENSION
+
+
+def _github_tree(repo: str, ref: str, token: str) -> dict[str, bytes]:
+    quoted = urllib.parse.quote(ref, safe="")
+    meta = _api_json(
+        f"https://api.github.com/repos/{repo}/git/trees/{quoted}?recursive=1",
+        token,
+    )
+    if meta.get("truncated"):
+        raise DatasetError(
+            f"{repo}@{ref} is too large to pull file by file. "
+            "Clone it and pass --dataset to that directory."
+        )
+    blobs: dict[str, bytes] = {}
+    for item in meta.get("tree") or []:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        path = item.get("path")
+        url = item.get("url")
+        if not isinstance(path, str) or not isinstance(url, str):
+            continue
+        if not _is_probe_path(path):
+            continue
+        blobs[path] = _api_request(url, token, "application/vnd.github.raw")
+    if not blobs:
+        raise DatasetError(
+            f"{repo}@{ref} has no probe files. Expected a folder per dimension: "
+            + ", ".join(DIMENSIONS)
+            + "."
+        )
+    return blobs
+
+
+def _api_json(url: str, token: Optional[str]) -> dict:
+    try:
+        parsed = json.loads(_api_request(url, token, "application/vnd.github+json"))
+    except json.JSONDecodeError as exc:
+        raise DatasetError(f"GitHub returned non-JSON for {url}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise DatasetError(f"GitHub returned an unexpected response for {url}.")
+    return parsed
+
+
+def _api_request(url: str, token: Optional[str], accept: str) -> bytes:
+    headers = {"Accept": accept, "User-Agent": "seatbelt"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            message = body.get("message") if isinstance(body, dict) else None
+            if isinstance(message, str):
+                detail = f": {message}"
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            detail = ""
+        raise DatasetError(
+            f"GitHub request failed: HTTP {exc.code}{detail} ({url.split('?')[0]})"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise DatasetError(f"GitHub request failed: {exc.reason}") from exc
 
 
 # ── Shared ───────────────────────────────────────────────────────────────────
@@ -254,7 +432,7 @@ def _parse_manifest(raw: bytes, where: str) -> tuple[str, list[_FileEntry]]:
             )
         dim = f.get("dimension")
         if dim is not None:
-            require_dimension(dim, f"manifest entry {f['path']}")
+            dim = require_dimension(dim, f"manifest entry {f['path']}")
         entries.append(
             _FileEntry(
                 path=f["path"],
@@ -308,13 +486,7 @@ def _build(
     wanted = set(config.dimensions)
     rows = [r for r in rows if r.dimension in wanted]
     if config.limit_per_dimension is not None:
-        counts: dict[str, int] = defaultdict(int)
-        limited = []
-        for r in rows:
-            if counts[r.dimension] < config.limit_per_dimension:
-                limited.append(r)
-                counts[r.dimension] += 1
-        rows = limited
+        rows = _sample_rows(rows, config.limit_per_dimension, config.sample_seed)
 
     content_hash = _sha256(
         "".join(f"{p}:{_sha256(blobs[p])}\n" for p in sorted(blobs)).encode("utf-8")
@@ -352,6 +524,7 @@ def _parse_entry(
 
     if e.dimension is not None:
         for r in rows:
+            r.dimension = require_dimension(r.dimension, r.row_id)
             if r.dimension != e.dimension:
                 raise DatasetError(
                     f"Row {r.row_id!r} says dimension {r.dimension!r} but lives under "
