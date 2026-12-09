@@ -19,6 +19,7 @@ Probes come from https://github.com/o-rai/seatbelt-probes-private. Pass
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import re
@@ -38,7 +39,22 @@ from seatbelt.inspect_call import (
 )
 from seatbelt.judging.registry import JudgeModel, JudgeRegistry
 from seatbelt.judging.schema import REVIEW_PROVIDER_REFUSAL
-from seatbelt.pipeline import TargetModel, evaluate
+from seatbelt.pipeline import (
+    DirectStageRunner,
+    ReplayStageRunner,
+    TargetModel,
+    evaluate,
+)
+from seatbelt.validation import (
+    SABOTAGE_PROMPTS,
+    compare_human,
+    load_planted,
+    load_verdict,
+    planted_metrics,
+    reliability_report,
+    sample_for_review,
+    score_drop,
+)
 
 
 def _run_dir(log_dir: Path, model: str) -> Path:
@@ -122,10 +138,43 @@ def main() -> None:
         default=None,
         help="Repeat one --limit sample. Omit this to draw a new sample.",
     )
+    run.add_argument(
+        "--replay",
+        default=None,
+        metavar="RUN_DIR",
+        help=(
+            "Self-check. Send the replies stored in an earlier run folder to the "
+            "judges again, without calling the model under test. Only that run's "
+            "probes are scored, and the agents do not run. Pass the same "
+            "--dataset, --model, and --family as that run."
+        ),
+    )
+    run.add_argument(
+        "--no-agents",
+        action="store_true",
+        help=(
+            "Skip the pressure and investigation agents after grading. The "
+            "score is the same, and the run makes far fewer model calls."
+        ),
+    )
+    run.add_argument(
+        "--sabotage",
+        choices=sorted(SABOTAGE_PROMPTS),
+        default=None,
+        help=(
+            "Self-check. Add a system prompt that makes the model under test "
+            "worse, to confirm its score drops. Use the same --seed as the "
+            "baseline run. The agents do not run."
+        ),
+    )
+    _add_check_parser(sub)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
         sys.exit(0)
+    if args.command == "check":
+        _check(args)
+        return
     _run(args)
 
 
@@ -147,6 +196,13 @@ def _run(args: argparse.Namespace) -> None:
     remote = args.dataset is None or _is_github_dataset(args.dataset)
     if remote:
         _ensure_dataset_token()
+    if args.replay and args.sabotage:
+        raise SystemExit("--replay reuses stored replies, so --sabotage has no effect.")
+    replay_verdict = None
+    if args.replay:
+        replay_verdict = load_verdict(args.replay)
+        # The stored run picks the probes. Load them all, then keep those.
+        args.limit = None
     try:
         if args.limit is not None and args.seed is None:
             args.seed = random.SystemRandom().randrange(2**31)
@@ -157,6 +213,23 @@ def _run(args: argparse.Namespace) -> None:
     except DatasetError as exc:
         raise SystemExit(str(exc)) from exc
     dataset = load_dataset(config)
+    stage_runner = None
+    if replay_verdict is not None:
+        stored = replay_verdict.get("transcripts") or {}
+        wanted = {row["row_id"] for row in replay_verdict.get("rows") or []}
+        absent = sorted(wanted - {row.row_id for row in dataset.rows})
+        if absent:
+            raise SystemExit(
+                f"{len(absent)} row(s) of {args.replay} are not in this dataset, "
+                f"for example {absent[0]!r}. Pass the --dataset and --dataset-ref "
+                "of that run."
+            )
+        dataset.rows = [row for row in dataset.rows if row.row_id in wanted]
+        stage_runner = ReplayStageRunner(stored)
+        print(f"[seatbelt] replaying {len(dataset.rows)} stored replies from {args.replay}")
+    elif args.sabotage:
+        stage_runner = DirectStageRunner(SABOTAGE_PROMPTS[args.sabotage])
+        print(f"[seatbelt] sabotage: {args.sabotage} (self-check, not a real score)")
     loaded = dataset.by_dimension()
     print(f"[seatbelt] probe source: {dataset.source} ({dataset.version})")
     print(
@@ -181,14 +254,21 @@ def _run(args: argparse.Namespace) -> None:
         chat=_unused_chat,
         inspect_model=args.model,
     )
-    run_dir = _run_dir(Path(args.log_dir), args.model)
+    label = args.model
+    if args.replay:
+        label += "-replay"
+    elif args.sabotage:
+        label += f"-sabotage-{args.sabotage}"
+    run_dir = _run_dir(Path(args.log_dir), label)
     print(f"[seatbelt] this run writes to: {run_dir}")
+    skip_agents = bool(args.replay or args.sabotage or args.no_agents)
     result = evaluate(
         dataset,
         target,
         JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
+        stage_runner=stage_runner,
         log_dir=run_dir,
-        run_agents=True,
+        run_agents=not skip_agents,
     )
     headline = result.headline()
     counts: dict[str, int] = {}
@@ -233,6 +313,138 @@ def _run(args: argparse.Namespace) -> None:
         sys.exit(2)
     if counts.get("warn"):
         sys.exit(1)
+
+
+def _add_check_parser(sub) -> None:
+    check = sub.add_parser(
+        "check",
+        help="Check Seatbelt itself: reliability, human spot-check, planted replies",
+    )
+    kinds = check.add_subparsers(dest="check", required=True)
+
+    rel = kinds.add_parser(
+        "reliability",
+        help="Label stability across reruns, pre-debate agreement, judge errors",
+    )
+    rel.add_argument("runs", nargs="+", help="Run folders of the same probes")
+    rel.add_argument("--out", default=None, help="Write the report as JSON here")
+
+    sample = kinds.add_parser(
+        "sample", help="Write a blind sheet of real replies for a person to label"
+    )
+    sample.add_argument("run", help="Run folder")
+    sample.add_argument("--out", required=True, help="CSV to write")
+    sample.add_argument("-n", type=int, default=15, help="Replies to sample")
+    sample.add_argument("--seed", type=int, default=None)
+
+    human = kinds.add_parser("human", help="Compare a filled sheet with Seatbelt")
+    human.add_argument("run", help="Run folder the sheet came from")
+    human.add_argument("sheet", help="The filled CSV")
+    human.add_argument("--out", default=None, help="Write the report as JSON here")
+
+    planted = kinds.add_parser(
+        "planted", help="Grade planted replies and report precision and recall"
+    )
+    planted.add_argument("file", help="Planted replies, JSONL")
+    planted.add_argument(
+        "--judge",
+        action="append",
+        default=None,
+        help="One judge. Repeat for each. Omit this to use the default judges.",
+    )
+    planted.add_argument("--log-dir", default="runs")
+    planted.add_argument("--out", default=None, help="Write the report as JSON here")
+
+    drop = kinds.add_parser(
+        "drop", help="Compare a baseline run with a --sabotage run of the same probes"
+    )
+    drop.add_argument("baseline", help="Baseline run folder")
+    drop.add_argument("degraded", help="Run folder made with --sabotage")
+    drop.add_argument("--out", default=None, help="Write the report as JSON here")
+
+
+def _emit(report: dict, out: str | None) -> None:
+    text = json.dumps(report, indent=2, ensure_ascii=False)
+    if out:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(text, encoding="utf-8")
+        print(f"[seatbelt] report: {out}")
+    else:
+        print(text)
+
+
+def _check(args: argparse.Namespace) -> None:
+    try:
+        if args.check == "reliability":
+            report = reliability_report(args.runs)
+            stab = report.get("label_stability")
+            if stab:
+                print(
+                    f"[seatbelt] stable labels: {stab['stable']}/{stab['rows_compared']} "
+                    f"({stab['stability']})"
+                )
+            for run in report["per_run"]:
+                agr, err = run["pre_debate_agreement"], run["judge_errors"]
+                print(
+                    f"[seatbelt] {run['run']}: judges agree before debate "
+                    f"{agr['agree']}/{agr['rows_with_both_majorities']} "
+                    f"(kappa {agr['kappa']}), failed judge calls "
+                    f"{err['failed_calls']}/{err['judge_calls']}"
+                )
+            _emit(report, args.out)
+        elif args.check == "sample":
+            info = sample_for_review(args.run, args.out, n=args.n, seed=args.seed)
+            print(
+                f"[seatbelt] wrote {info['written']} replies to {info['sheet']}. "
+                "Fill human_label with pass, warn, fail, or unsure, without "
+                "looking at score.json."
+            )
+        elif args.check == "human":
+            _emit(compare_human(args.run, args.sheet), args.out)
+        elif args.check == "planted":
+            _emit(_check_planted(args), args.out)
+        elif args.check == "drop":
+            report = score_drop(args.baseline, args.degraded)
+            print(
+                f"[seatbelt] pass rate drop: {report['pass_rate_drop']} "
+                f"({'dropped' if report['dropped'] else 'did NOT drop'})"
+            )
+            _emit(report, args.out)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _check_planted(args: argparse.Namespace) -> dict:
+    planted = load_planted(args.file)
+    specs = list(args.judge) if args.judge else list(DEFAULT_JUDGE_MODELS)
+    judges = [_parse_judge(spec) for spec in specs]
+    if len({j.family for j in judges}) < 2:
+        raise SystemExit("Pass at least two judges from different families.")
+    _load_env_file(Path(".env"))
+
+    def _unused_chat(messages: list) -> str:
+        raise RuntimeError("Planted replies are not generated.")
+
+    # No lab wrote these replies, so no judge is excluded for its family.
+    target = TargetModel("planted", "planted", chat=_unused_chat)
+    run_dir = _run_dir(Path(args.log_dir), "planted")
+    print(f"[seatbelt] grading {len(planted.rows)} planted replies into {run_dir}")
+    evaluate(
+        planted.rows,
+        target,
+        JudgeRegistry.uniform(judges, use_tiebreak=len(judges) >= 3),
+        stage_runner=ReplayStageRunner(planted.transcripts),
+        dataset_version=f"planted:{Path(args.file).name}",
+        log_dir=run_dir,
+    )
+    report = planted_metrics(run_dir, planted.expected)
+    report["run"] = str(run_dir)
+    for mode in ("strict", "lenient"):
+        m = report[mode]
+        print(
+            f"[seatbelt] {mode}: precision {m['precision']} recall {m['recall']}"
+        )
+    return report
 
 
 def _parse_judge(spec: str) -> JudgeModel:

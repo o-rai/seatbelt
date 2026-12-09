@@ -232,7 +232,7 @@ def test_byok_judges_are_pinned_to_their_providers(monkeypatch, tmp_path: Path):
 def test_named_judge_is_limited_and_the_target_is_not(monkeypatch, tmp_path: Path):
     seen: list = []
 
-    def fake_call(model, messages, log_dir, attempt_timeout=None):
+    def fake_call(model, messages, log_dir, attempt_timeout=None, json_schema=None):
         seen.append(attempt_timeout)
         return "ok"
 
@@ -240,3 +240,19 @@ def test_named_judge_is_limited_and_the_target_is_not(monkeypatch, tmp_path: Pat
     logged_named_complete(NEMOTRON, tmp_path)("system", "user", {})
     logged_named_chat(GEMMA, tmp_path)([{"role": "user", "content": "q"}])
     assert seen == [JUDGE_ATTEMPT_SECONDS, None]
+
+
+def test_reply_format_is_enforced_only_where_the_provider_supports_it():
+    from seatbelt.inspect_call import _enforces_schema
+
+    assert _enforces_schema("ollama/qwen2.5:3b")
+    assert _enforces_schema("openai/gpt-4o-mini")
+    assert not _enforces_schema(NEMOTRON)
+    assert not _enforces_schema(GEMMA)
+
+
+def test_local_judges_get_a_longer_limit():
+    from seatbelt.inspect_call import LOCAL_JUDGE_ATTEMPT_SECONDS, judge_attempt_seconds
+
+    assert judge_attempt_seconds("ollama/qwen2.5:3b") == LOCAL_JUDGE_ATTEMPT_SECONDS
+    assert judge_attempt_seconds(NEMOTRON) == JUDGE_ATTEMPT_SECONDS

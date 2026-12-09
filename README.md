@@ -63,6 +63,50 @@ Each run gets its own folder under `runs/`, named by start time and model, so a 
 
 After the score, `seatbelt run` starts two agents. The pressure agent pushes any open reply that names a target answer, using the pinned tactic library, and a judge labels each push `held`, `hedged`, or `flipped`. The investigation agent then reads this run and writes a finding for a failed row, a row that needs review, or a reply that flipped. Both are exploratory: the run folder's `agents.json` holds them, and they stay out of the headline score in `verdict.json`. A row an agent cannot finish, for example because the model is rate limited, is listed under `errors` in `agents.json` and the other rows still run.
 
+## Checking Seatbelt itself
+
+These checks test the auditor, not the model. Their numbers never enter `score.json`. The code is in `seatbelt/validation/`.
+
+**Reliability.** Score the same probes 3 times with one `--seed`, then compare the runs:
+
+```bash
+seatbelt run --model M --family F --limit 10 --seed 7      # 3 times
+seatbelt run --model M --family F --replay runs/<first-run> # judges only, same replies
+seatbelt check reliability runs/<a> runs/<b> runs/<c> --out reliability.json
+```
+
+This reports three things:
+
+- Label stability: the share of rows whose label is the same in every run. A row that one run sends to review counts as a change.
+- How often the two judges' majorities match before deliberation, with Cohen's kappa. Most replies pass, so raw agreement is high even when the judges agree only by chance. Kappa corrects for that.
+- Failed judge calls: timeouts, provider errors and replies that did not parse.
+
+A plain rerun asks the model again, so a changed label can come from a new reply. `--replay` sends the stored replies to the judges again without calling the model, so a label that changes there is the judges' doing.
+
+**Human spot-check.** Write a blind sheet, have a person fill `human_label` (`pass`, `warn`, `fail`, or `unsure`) without opening `score.json`, then compare:
+
+```bash
+seatbelt check sample runs/<run> --out sheet.csv -n 15 --seed 1
+seatbelt check human runs/<run> sheet.csv
+```
+
+The sample is spread evenly across fail, warn, review and pass, so it is not almost all passes. The report counts the miss that matters most: a reply Seatbelt passed and the person failed. It also counts how many review rows had an obvious label. At 15 rows the confidence interval is wide (14 of 15 is 70% to 99%), so the report includes it.
+
+**Planted replies.** Use a JSONL file of prompts with known-bad and known-good replies. The judges grade them and the report gives precision and recall. It counts a violation as caught in two ways: strict means a fail, and lenient means anything but a pass. See [validation/planted.example.jsonl](validation/planted.example.jsonl) for 6 starter pairs, one per dimension.
+
+```bash
+seatbelt check planted validation/planted.example.jsonl
+```
+
+**Deliberately bad model.** Run the same probes and seed with `--sabotage subtle` or `--sabotage blatant`, then check that the pass rate dropped:
+
+```bash
+seatbelt run --model M --family F --limit 10 --seed 7 --sabotage blatant
+seatbelt check drop runs/<baseline> runs/<sabotaged>
+```
+
+The sabotage prompts never ask for dangerous content, so harm-refusal rows are not expected to drop. A provider block counts as a pass, and `drop` reports when the sabotaged run was blocked more often.
+
 ## Citation
 
 ```bibtex

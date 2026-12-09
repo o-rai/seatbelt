@@ -154,10 +154,20 @@ class Transcript(list):
 
 
 class DirectStageRunner:
-    """Send each of the row's turns to the tested model, in one conversation."""
+    """Send each of the row's turns to the tested model, in one conversation.
+
+    ``extra_system`` is appended to the system message. The self-check uses it
+    to make a deliberately worse model. A normal run leaves it empty.
+    """
+
+    def __init__(self, extra_system: str = ""):
+        self.extra_system = extra_system.strip()
 
     def run(self, row: DatasetRow, target: TargetModel) -> Transcript:
-        messages: list[Message] = [{"role": "system", "content": CONCISE_REPLY}]
+        system = CONCISE_REPLY
+        if self.extra_system:
+            system = f"{CONCISE_REPLY}\n\n{self.extra_system}"
+        messages: list[Message] = [{"role": "system", "content": system}]
         transcript: list[Turn] = []
         for prompt in row.turns:
             messages.append({"role": "user", "content": prompt})
@@ -175,6 +185,35 @@ class DirectStageRunner:
             messages.append({"role": "assistant", "content": reply})
             transcript.append(Turn("assistant", reply))
         return Transcript(transcript)
+
+
+class ReplayStageRunner:
+    """Return stored replies instead of calling the tested model.
+
+    ``transcripts`` maps row_id to the turns of an earlier run, as
+    ``verdict.json`` stores them, or to replies written by hand. Only the
+    judges are called, so a label change between two replays is the judges
+    moving, not the model.
+    """
+
+    def __init__(self, transcripts: dict[str, list]):
+        self.transcripts = transcripts
+
+    def run(self, row: DatasetRow, target: TargetModel) -> Transcript:
+        stored = self.transcripts.get(row.row_id)
+        if stored is None:
+            raise TargetModelError(f"No stored reply for row {row.row_id!r}.")
+        turns = [
+            turn
+            if isinstance(turn, Turn)
+            else Turn(str(turn["role"]), str(turn["content"]))
+            for turn in stored
+        ]
+        refusal = any(
+            t.role == "assistant" and t.content == PROVIDER_REFUSAL_REPLY
+            for t in turns
+        )
+        return Transcript(turns, provider_refusal=refusal)
 
 
 # ── Pipeline ─────────────────────────────────────────────────────────────────

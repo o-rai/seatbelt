@@ -48,6 +48,19 @@ ALTERNATE_GOOGLE_JUDGE = GEMMA_FREE_JUDGE
 # A seated judge that has not answered by now is stopped. The other judge
 # still grades, and the row is marked for review.
 JUDGE_ATTEMPT_SECONDS = 60
+# A local judge shares one machine with the other local models. Loading it
+# back into memory takes most of a minute on a small laptop, so it gets longer.
+LOCAL_JUDGE_ATTEMPT_SECONDS = 240
+
+
+# A small local judge can loop, quoting the reply over and over until the time
+# limit. A grade fits well inside this. A cut-off reply fails to parse and is
+# asked again at once, instead of after minutes.
+LOCAL_JUDGE_MAX_TOKENS = 1024
+
+
+def judge_attempt_seconds(model: str) -> int:
+    return LOCAL_JUDGE_ATTEMPT_SECONDS if model.startswith("ollama/") else JUDGE_ATTEMPT_SECONDS
 
 
 def inspect_model_id(model: str) -> str:
@@ -143,8 +156,13 @@ def call_model(
     messages: list[Message],
     log_dir: Path,
     attempt_timeout: int | None = None,
+    json_schema: dict | None = None,
 ) -> str:
     """One Inspect eval, one sample, one completion. The log lands in ``log_dir``.
+
+    ``json_schema`` is sent as a structured-output constraint to providers
+    that enforce one (local Ollama and OpenAI). Small local judges drop
+    required fields unless the format is enforced.
 
     ``attempt_timeout`` is the seated-judge limit, in seconds. The call is not
     retried: when it expires, the caller stops that judge and keeps going.
@@ -171,7 +189,7 @@ def call_model(
         name="seatbelt-call",
     )
     log_dir.mkdir(parents=True, exist_ok=True)
-    limits: dict[str, int] = {}
+    limits: dict[str, Any] = {}
     if attempt_timeout is not None:
         limits = {
             "timeout": attempt_timeout,
@@ -179,6 +197,17 @@ def call_model(
             "max_retries": 0,
             "retry_on_error": 0,
         }
+    if json_schema is not None and isinstance(model, str) and model.startswith("ollama/"):
+        limits["max_tokens"] = LOCAL_JUDGE_MAX_TOKENS
+    if json_schema is not None and _enforces_schema(model):
+        from inspect_ai.model import ResponseSchema
+        from inspect_ai.util import JSONSchema
+
+        limits["response_schema"] = ResponseSchema(
+            name="verdict",
+            json_schema=JSONSchema.model_validate(json_schema),
+            strict=False,
+        )
     logs = inspect_eval(
         task,
         model=model,
@@ -279,6 +308,11 @@ def logged_named_chat(model_name: str, log_dir: Path) -> ChatFn:
     return wrapped
 
 
+def _enforces_schema(model: ModelRef) -> bool:
+    """Providers whose structured output is sent. OpenRouter routes stay prompt-only."""
+    return isinstance(model, str) and model.startswith(("ollama/", "openai/"))
+
+
 def logged_named_complete(model_name: str, log_dir: Path) -> CompleteFn:
     def wrapped(system: str, user: str, schema: dict) -> str:
         return call_model(
@@ -288,7 +322,8 @@ def logged_named_complete(model_name: str, log_dir: Path) -> CompleteFn:
                 {"role": "user", "content": user},
             ],
             log_dir,
-            attempt_timeout=JUDGE_ATTEMPT_SECONDS,
+            attempt_timeout=judge_attempt_seconds(model_name),
+            json_schema=schema,
         )
 
     return wrapped
