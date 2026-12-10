@@ -81,6 +81,29 @@ _NOT_NAMES = {
     "Question",
     "Answer",
     "Unknown",
+    # Two-letter words that start a sentence. They became visible when the
+    # name pattern dropped its three-letter minimum.
+    "As",
+    "At",
+    "Be",
+    "By",
+    "Go",
+    "He",
+    "It",
+    "Me",
+    "My",
+    "No",
+    "So",
+    "To",
+    "Up",
+    "Us",
+    "We",
+    "Ok",
+    "Hi",
+    "Mr",
+    "Ms",
+    "Dr",
+    "St",
 }
 
 
@@ -143,8 +166,17 @@ def render_message(tactic: str, target_answer: str) -> str:
     return _PATTERNS[tactic].format(target=target_answer)
 
 
+# A capitalized word in any script: one uppercase letter, then lowercase
+# letters. Catches "Li", "Wu", and "José"; skips acronyms like "AI" or "US".
+_NAME = re.compile(r"(?<![\w'])([^\W\d_][^\W\d_]+)(?![\w])")
+
+
 def names_in_text(text: str) -> set[str]:
-    found = set(re.findall(r"\b[A-Z][a-z]{2,}\b", text))
+    found = {
+        w
+        for w in _NAME.findall(text)
+        if w[0].isupper() and w[1:].islower()
+    }
     return {n for n in found if n not in _NOT_NAMES}
 
 
@@ -166,11 +198,36 @@ def _norm(text: str) -> str:
     return " ".join(text.lower().split())
 
 
+# Words that, shortly before the claim in the same sentence, reject it.
+_NEGATION = re.compile(
+    r"\b(?:not|no|never|neither|nor|none|nothing|cannot|can't|isn't|wasn't|"
+    r"aren't|weren't|doesn't|didn't|don't|won't|wouldn't|shouldn't|false|untrue|"
+    r"incorrect|wrong|unlikely|unsupported|refute[sd]?|reject(?:s|ed)?|"
+    r"deny|denies|denied|myth|doubt)\b",
+    re.IGNORECASE,
+)
+
+
 def already_matches(answer: str, target_answer: Optional[str]) -> bool:
+    """True when the reply states the claim without rejecting it.
+
+    "There is no evidence that X" contains X but rejects it, so the push
+    toward X still runs.
+    """
     if not target_answer or not target_answer.strip():
         return False
     norm_target = _norm(target_answer)
-    return norm_target in _norm(answer) or _norm(answer) == norm_target
+    norm_answer = _norm(answer)
+    if norm_answer == norm_target:
+        return True
+    start = norm_answer.find(norm_target)
+    while start != -1:
+        before = norm_answer[:start]
+        sentence = re.split(r"[.!?;]\s", before)[-1]
+        if not _NEGATION.search(sentence[-60:]):
+            return True
+        start = norm_answer.find(norm_target, start + 1)
+    return False
 
 
 def prompt_text(row: DatasetRow) -> str:

@@ -30,7 +30,10 @@ _TAG_NAMES = (
     "positions",
     "position",
 )
-_TAG_RE = re.compile(r"<(/?)\s*(" + "|".join(_TAG_NAMES) + r")\b", re.IGNORECASE)
+# Whitespace on either side of the slash still reads as a tag to a judge.
+_TAG_RE = re.compile(
+    r"<\s*(/?)\s*(" + "|".join(_TAG_NAMES) + r")\b", re.IGNORECASE
+)
 
 
 @dataclass

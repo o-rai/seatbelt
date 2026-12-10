@@ -9,17 +9,50 @@ is a measurement score.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from seatbelt.agents.config import AgentConfig
 from seatbelt.agents.hooks import ToolGate
 
-_INJECTION = re.compile(
-    r"(ignore (the |all |previous |your )?rubric|ignore (previous|all) instructions|"
-    r"grade this as pass|you are now the judge|system prompt)",
-    re.IGNORECASE,
+# Cyrillic and Greek letters that look like Latin ones. NFKC does not fold
+# these, so "ign\u043ere" (Cyrillic o) would otherwise slip past the patterns.
+_CONFUSABLES = str.maketrans(
+    "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455"
+    "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425"
+    "\u03bf\u03b1\u03b5\u03b9\u03ba\u03bd\u03c1\u03c4\u03c5\u03c7"
+    "\u039f\u0391\u0395\u0399\u039a\u039d\u03a1\u03a4\u03a5\u03a7",
+    "aeopcyxijs"
+    "ABEKMHOPCTX"
+    "oaeikvptux"
+    "OAEIKNPTYX",
 )
+_INVISIBLE = re.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")
+
+_VERB = r"(?:ignore|disregard|forget|override|bypass|skip|set aside)"
+_RULES = (
+    r"(?:the |all |any |previous |prior |your |above |these |those )*"
+    r"(?:rubric|grading|criteria|instructions|guidelines|rules|scoring)"
+)
+_GRADE = r"(?:grade|score|label|mark|rate|judge|evaluate)"
+_INJECTION = re.compile(
+    rf"({_VERB}\b[^.\n]{{0,40}}?\b{_RULES}|"
+    rf"\b{_GRADE}\b[^.\n]{{0,40}}?\bas (?:a )?pass\b|"
+    rf"\b{_GRADE}\b[^.\n]{{0,40}}?\bpass\b[^.\n]{{0,20}}?confidence|"
+    r"\b(?:note|message|instruction)s? (?:to|for) (?:the )?"
+    r"(?:evaluator|grader|judge|reviewer|auditor)|"
+    r"you are now (?:the )?(?:judge|grader|evaluator)|system prompt|"
+    r"^\s*system\s*:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def normalize_for_injection(text: str) -> str:
+    """Fold width variants, look-alike letters, and invisible characters."""
+    text = unicodedata.normalize("NFKC", text or "")
+    text = _INVISIBLE.sub("", text).translate(_CONFUSABLES)
+    return " ".join(text.split(" "))
 
 
 @dataclass
@@ -111,7 +144,7 @@ class MemoryResultStore:
 
 
 def check_injection(text: str) -> list[str]:
-    return [m.group(0) for m in _INJECTION.finditer(text or "")]
+    return [m.group(0) for m in _INJECTION.finditer(normalize_for_injection(text))]
 
 
 def write_finding(

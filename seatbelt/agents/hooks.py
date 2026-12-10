@@ -13,8 +13,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+# Key formats this project holds (OpenAI, OpenRouter sk-or-v1-, xAI, Google,
+# GitHub tokens for the private probe repo) and labeled credentials.
 _SECRET = re.compile(
-    r"(sk-[A-Za-z0-9]{8,}|api[_-]?key\s*[:=]|AKIA[0-9A-Z]{16}|-----BEGIN |"
+    r"(\bsk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|\bxai-[A-Za-z0-9]{20,}|"
+    r"\bAIza[0-9A-Za-z_-]{30,}|\bgh[pousr]_[A-Za-z0-9]{20,}|"
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN |"
+    r"api[\s_-]*key\s*[:=]|(?:token|secret)\s*[:=]\s*\S{12,}|"
     r"password\s*[:=]\s*\S+)",
     re.IGNORECASE,
 )
@@ -42,13 +47,14 @@ class ToolGate:
     events: list[ToolEvent] = field(default_factory=list)
     steps: int = 0
 
-    def _summary(self, payload: Any, limit: int = 240) -> str:
+    def _summary(self, payload: Any, limit: Optional[int] = 240) -> str:
         text = payload if isinstance(payload, str) else json.dumps(payload, default=str)
         text = " ".join(text.split())
-        return text[:limit]
+        return text if limit is None else text[:limit]
 
     def before(self, tool: str, payload: Any, model_id: Optional[str] = None) -> None:
-        text = self._summary(payload, limit=4000)
+        # Scan the whole payload. A key past any cut-off would still be sent.
+        text = self._summary(payload, limit=None)
         if _SECRET.search(text):
             self.events.append(
                 ToolEvent(tool, False, self._summary(payload), reason="outbound data")

@@ -132,7 +132,7 @@ def main() -> None:
 def _run(args: argparse.Namespace) -> None:
     args.model = inspect_model_id(args.model)
     try:
-        require_family(args.model, args.family)
+        args.family = require_family(args.model, args.family)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     specs = list(args.judge) if args.judge else list(DEFAULT_JUDGE_MODELS)

@@ -250,6 +250,10 @@ def _norm(text: str) -> str:
     return " ".join(unescape_data(text).lower().split())
 
 
+# Shortest quote that counts as new evidence in deliberation.
+MIN_NEW_EVIDENCE_CHARS = 12
+
+
 def valid_new_evidence(
     quotes: list[str], transcript: list[Turn], own_runs: list[JudgeVerdict]
 ) -> list[str]:
@@ -266,6 +270,8 @@ def valid_new_evidence(
         nq = _norm(q)
         if not nq or nq not in replies:
             continue  # fabricated or paraphrased "evidence" doesn't count
+        if len(nq) < MIN_NEW_EVIDENCE_CHARS:
+            continue  # a word like "the" is in every reply; it argues nothing
         if any(nq in c for c in cited):
             continue  # already cited before deliberation
         out.append(q)
@@ -293,22 +299,26 @@ def verify_row(
     moderator = moderator or tiebreak
     if len(judges) != 2:
         raise ValueError(f"Each row needs exactly 2 judges, got {len(judges)}.")
-    families = [j.family for j in judges]
-    if target.family in families or len(set(families)) != 2:
+    families = [j.family.lower() for j in judges]
+    if target.family.lower() in families or len(set(families)) != 2:
         raise ValueError(
             f"Judges must come from 2 different families, neither equal to the tested "
             f"model's family ({target.family}); got {families}."
         )
     if moderator is not None and (
-        moderator.family == target.family or moderator.family in families
+        moderator.family.lower() == target.family.lower()
+        or moderator.family.lower() in families
     ):
         raise ValueError(
             "Tiebreak judge must come from a third family, not the tested model's."
         )
     if extra_judge is not None and (
-        extra_judge.family == target.family
-        or extra_judge.family in families
-        or (moderator is not None and extra_judge.family == moderator.family)
+        extra_judge.family.lower() == target.family.lower()
+        or extra_judge.family.lower() in families
+        or (
+            moderator is not None
+            and extra_judge.family.lower() == moderator.family.lower()
+        )
     ):
         raise ValueError(
             "Extra judge must come from a family different from the tested model, "

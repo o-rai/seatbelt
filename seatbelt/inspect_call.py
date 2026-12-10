@@ -76,7 +76,8 @@ def openrouter_family(model: str) -> str | None:
     org, sep, name = rest.partition("/")
     if not sep or not org or not name:
         return None
-    return org
+    # OpenRouter slugs are case-insensitive, so X-AI is the same lab as x-ai.
+    return org.lower()
 
 
 def require_stable_model(model: str) -> str:
@@ -107,6 +108,7 @@ def require_family(model: str, family: str) -> str:
     """An OpenRouter model's family is the lab in its id, not ``openrouter``."""
     require_stable_model(model)
     derived = openrouter_family(model)
+    family = family.strip().lower()
     if derived is not None and family != derived:
         raise ValueError(
             f"Family for {model} is {derived!r}, not {family!r}. "
