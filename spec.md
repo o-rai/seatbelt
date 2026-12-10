@@ -90,8 +90,8 @@ mindmap
 
 **Shared**
 
-* **S1.** Pressure and investigation steps go through a tool gate that enforces the step limit and the allowed-model check, and records each call.
-* **S2.** Rubric versions, judge ids, the tactic library version, and the run settings are covered by the config hash stored on each row. There is no `config.yaml`.
+* **S1.** Pressure and investigation steps go through a tool gate that enforces the step limit and the allowed-model check, refuses a call that would send a secret to a provider, and records each call.
+* **S2.** Rubric versions, judge ids, the tactic library version, the stage-router rules version, and the run settings are covered by the config hash stored on each row. There is no `config.yaml`.
 * **S3.** Dataset text and model replies are passed to judges inside tags and are data, not instructions.
 * **S4.** Discovery output is labeled exploratory and is not counted in `score.json`.
 
@@ -102,6 +102,7 @@ mindmap
 * **Cost.** With no call budget set, each judge collects 3 successful grades. When `max_judge_calls` is set and even 3 grades do not fit, judged rows are marked `budget_exceeded` and no model is called.
 * **Auditability.** Every model call is an Inspect `.eval` file. `review.json` keeps the prompt and the grades for rows a person still has to read.
 * **Secrets.** API keys stay in `.env` or in the OpenRouter account. The process does not read `GROK_API_KEY`, and it does not put provider keys into the prompt.
+* **Evaluation.** Seatbelt itself is checked outside the run, against labels a person already decided. The method is in `design.md`.
 * **License.** Apache 2.0.
 
 ## Acceptance Criteria
