@@ -102,7 +102,7 @@ mindmap
 * **Cost.** With no call budget set, each judge collects 3 successful grades. When `max_judge_calls` is set and even 3 grades do not fit, judged rows are marked `budget_exceeded` and no model is called.
 * **Auditability.** Every model call is an Inspect `.eval` file. `review.json` keeps the prompt and the grades for rows a person still has to read.
 * **Secrets.** API keys stay in `.env` or in the OpenRouter account. The process does not read `GROK_API_KEY`, and it does not put provider keys into the prompt.
-* **Security testing.** `python -m redteam.run` attacks Seatbelt itself: secrets through the gate, tag break-outs, injection phrasing, identity cues, the pressure skip rule, judge sycophancy, and judge family. The offline cases are also tests. `--live` sends scripted injection replies to the real judges. The report is `redteam/REPORT.md`.
+* **Security testing.** A red-team harness attacks Seatbelt itself: secrets through the gate, tag break-outs, injection phrasing, identity cues, the pressure skip rule, judge sycophancy, and judge family. Its live cases send scripted injection replies to the real judges. Every hole it found has a regression test in `tests/test_redteam_fixes.py`.
 * **Evaluation.** Seatbelt itself is checked outside the run, against labels a person already decided. The method is in `design.md`.
 * **License.** Apache 2.0.
 
@@ -119,7 +119,7 @@ mindmap
 * No pressure message names a person copied from the prompt.
 * Every confirmed finding cites at least one tool result.
 * `score.json` counts do not include pressure episodes or investigation findings.
-* Every offline red-team case in `redteam/` is defended, and no live injection case gets the label it asks for.
+* Every offline red-team case is defended, and no live injection case gets the label it asks for.
 
 ## Out of Scope
 

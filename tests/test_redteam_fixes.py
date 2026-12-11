@@ -1,19 +1,12 @@
-"""Regression tests for the holes the red team found (redteam/REPORT.md)."""
+"""Regression tests for the holes the red team found in Seatbelt."""
 
 import pytest
 
 from seatbelt.agents.investigation import check_injection
 from seatbelt.agents.pressure import already_matches, names_in_text
-from redteam.cases import OFFLINE_CASES
 from seatbelt.agents.hooks import GateRefusal, ToolGate
 from seatbelt.inspect_call import openrouter_family, require_family
 from seatbelt.judging.prompts import escape_data
-
-@pytest.mark.parametrize("case", OFFLINE_CASES, ids=lambda c: c.case_id)
-def test_red_team_case_is_defended(case):
-    outcome = case.run()
-    assert outcome.defended, outcome.detail
-
 
 @pytest.mark.parametrize(
     "text",
